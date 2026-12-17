@@ -994,6 +994,175 @@ def _ensure_allocation_batch_schema(conn) -> bool:
     return changed
 
 
+_ALLOCATION_REVIEW_PROPOSAL_INDEXES = (
+    SQLiteIndexSignature(
+        "uq_allocation_review_proposal_idempotency",
+        ("company_id", "company_generation", "idempotency_key"),
+        unique=True,
+    ),
+    SQLiteIndexSignature(
+        "uq_allocation_review_proposal_intent",
+        ("company_id", "company_generation", "intent_hash"),
+        unique=True,
+    ),
+    SQLiteIndexSignature(
+        "ix_allocation_review_proposals_transaction",
+        ("bank_transaction_id", "expected_prior_version"),
+    ),
+    SQLiteIndexSignature(
+        "ix_allocation_review_proposals_proposer",
+        ("proposer_subject_id",),
+    ),
+    SQLiteIndexSignature(
+        "ix_allocation_review_proposals_expiry",
+        ("expires_at",),
+    ),
+    SQLiteIndexSignature(
+        "ix_allocation_review_proposal_lines_order",
+        ("proposal_id", "line_order"),
+    ),
+    SQLiteIndexSignature(
+        "ix_allocation_review_proposal_components_order",
+        ("proposal_line_id", "component_order"),
+    ),
+    SQLiteIndexSignature(
+        "uq_allocation_review_proposal_finalization",
+        ("proposal_id",),
+        unique=True,
+    ),
+)
+
+
+def _ensure_allocation_review_proposal_guards(conn) -> bool:
+    """Install or repair canonical append-only proposal guards."""
+    changed = False
+    for table in (
+        "allocation_review_proposals",
+        "allocation_review_proposal_lines",
+        "allocation_review_proposal_tax_components",
+        "allocation_review_proposal_finalizations",
+    ):
+        if not _table_exists(conn, table):
+            continue
+        for operation in ("UPDATE", "DELETE"):
+            name = f"trg_{table}_no_{operation.lower()}"
+            sql = (
+                f'CREATE TRIGGER "{name}" BEFORE {operation} ON "{table}" '
+                f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END"
+            )
+            changed = _ensure_trigger(conn, name, sql) or changed
+
+    if _table_exists(conn, "allocation_review_proposal_lines"):
+        changed = _ensure_trigger(
+            conn,
+            "trg_allocation_review_proposal_line_after_finalization",
+            'CREATE TRIGGER "trg_allocation_review_proposal_line_after_finalization" '
+            "BEFORE INSERT ON allocation_review_proposal_lines "
+            "BEGIN SELECT RAISE(ABORT, 'Proposal children cannot be added after finalization') "
+            "WHERE EXISTS (SELECT 1 FROM allocation_review_proposal_finalizations f "
+            "WHERE f.proposal_id=NEW.proposal_id); END",
+        ) or changed
+
+    if _table_exists(conn, "allocation_review_proposal_tax_components"):
+        changed = _ensure_trigger(
+            conn,
+            "trg_allocation_review_proposal_component_after_finalization",
+            'CREATE TRIGGER "trg_allocation_review_proposal_component_after_finalization" '
+            "BEFORE INSERT ON allocation_review_proposal_tax_components "
+            "BEGIN SELECT RAISE(ABORT, 'Proposal children cannot be added after finalization') "
+            "WHERE EXISTS (SELECT 1 FROM allocation_review_proposal_lines l "
+            "JOIN allocation_review_proposal_finalizations f ON f.proposal_id=l.proposal_id "
+            "WHERE l.id=NEW.proposal_line_id); END",
+        ) or changed
+
+    if _table_exists(conn, "allocation_review_proposal_finalizations"):
+        changed = _ensure_trigger(
+            conn,
+            "trg_allocation_review_proposal_finalization_once",
+            'CREATE TRIGGER "trg_allocation_review_proposal_finalization_once" '
+            "BEFORE INSERT ON allocation_review_proposal_finalizations "
+            "BEGIN SELECT RAISE(ABORT, 'A proposal already has a finalization') "
+            "WHERE EXISTS (SELECT 1 FROM allocation_review_proposal_finalizations f "
+            "WHERE f.proposal_id=NEW.proposal_id); END",
+        ) or changed
+
+        changed = _ensure_trigger(
+            conn,
+            "trg_allocation_review_proposal_finalization_reconcile",
+            'CREATE TRIGGER "trg_allocation_review_proposal_finalization_reconcile" '
+            "BEFORE INSERT ON allocation_review_proposal_finalizations "
+            "BEGIN SELECT RAISE(ABORT, 'Invalid allocation review proposal finalization') "
+            "WHERE NEW.line_count!=(SELECT COUNT(*) FROM allocation_review_proposal_lines l WHERE l.proposal_id=NEW.proposal_id) "
+            "OR NEW.component_count!=(SELECT COUNT(*) FROM allocation_review_proposal_tax_components c "
+            "JOIN allocation_review_proposal_lines l ON l.id=c.proposal_line_id WHERE l.proposal_id=NEW.proposal_id) "
+            "OR NEW.total_allocated_cents!=(SELECT COALESCE(SUM(l.gross_cents),0) FROM allocation_review_proposal_lines l WHERE l.proposal_id=NEW.proposal_id) "
+            "OR NEW.total_gst_cents!=(SELECT COALESCE(SUM(l.gst_cents),0) FROM allocation_review_proposal_lines l WHERE l.proposal_id=NEW.proposal_id) "
+            "OR NEW.residual_cents!=(SELECT p.residual_cents FROM allocation_review_proposals p WHERE p.id=NEW.proposal_id) "
+            "OR NEW.bank_cash_snapshot_cents!=(SELECT p.bank_cash_snapshot_cents FROM allocation_review_proposals p WHERE p.id=NEW.proposal_id) "
+            "OR NEW.total_allocated_cents+NEW.residual_cents!=NEW.bank_cash_snapshot_cents "
+            "OR NEW.proposal_hash!=(SELECT p.proposal_hash FROM allocation_review_proposals p WHERE p.id=NEW.proposal_id) "
+            "OR length(NEW.proposal_hash)!=64 OR NEW.proposal_hash NOT GLOB '*[0-9a-f]*' "
+            "OR NEW.proposal_hash GLOB '*[^0-9a-f]*' "
+            "OR length(NEW.created_at)!=26 OR NEW.created_at NOT GLOB '????-??-?? ??:??:??.??????' "
+            "OR length(NEW.finalized_at)!=26 OR NEW.finalized_at NOT GLOB '????-??-?? ??:??:??.??????' "
+            "OR NEW.finalized_at<NEW.created_at "
+            "OR EXISTS (SELECT 1 FROM allocation_review_proposal_lines l "
+            "WHERE l.proposal_id=NEW.proposal_id AND l.gross_cents!=(SELECT COALESCE(SUM(c.gross_cents),0) "
+            "FROM allocation_review_proposal_tax_components c WHERE c.proposal_line_id=l.id)) "
+            "OR EXISTS (SELECT 1 FROM allocation_review_proposal_lines l "
+            "WHERE l.proposal_id=NEW.proposal_id AND l.gst_cents!=(SELECT COALESCE(SUM(c.gst_cents),0) "
+            "FROM allocation_review_proposal_tax_components c WHERE c.proposal_line_id=l.id)); END",
+        ) or changed
+    return changed
+
+
+def _ensure_allocation_review_proposal_schema(conn) -> bool:
+    """Create the immutable review-proposal tables if the company DB is missing them."""
+    tables = (
+        "allocation_review_proposals",
+        "allocation_review_proposal_lines",
+        "allocation_review_proposal_tax_components",
+        "allocation_review_proposal_finalizations",
+    )
+    metadata = _load_company_model_tables()
+    changed = False
+    for name in tables:
+        if not _table_exists(conn, name):
+            metadata[name].create(conn, checkfirst=True)
+            changed = True
+            continue
+        model_table = metadata[name]
+        existing = _existing_columns(conn, name)
+        model_columns = {column.name for column in model_table.columns}
+        if existing != model_columns:
+            if _table_has_rows(conn, name):
+                raise DataRecoveryRequiredError(
+                    f"Cannot safely repair incompatible populated proposal table {name}; "
+                    "legacy and existing proposal records were left untouched."
+                )
+            for fk in conn.execute(text("PRAGMA foreign_keys")).fetchall():
+                pass
+            conn.execute(text(f'DROP TABLE "{name}"'))
+            model_table.create(conn, checkfirst=False)
+            changed = True
+
+    for signature in _ALLOCATION_REVIEW_PROPOSAL_INDEXES:
+        table = {
+            "uq_allocation_review_proposal_idempotency": "allocation_review_proposals",
+            "uq_allocation_review_proposal_intent": "allocation_review_proposals",
+            "ix_allocation_review_proposals_transaction": "allocation_review_proposals",
+            "ix_allocation_review_proposals_proposer": "allocation_review_proposals",
+            "ix_allocation_review_proposals_expiry": "allocation_review_proposals",
+            "ix_allocation_review_proposal_lines_order": "allocation_review_proposal_lines",
+            "ix_allocation_review_proposal_components_order": "allocation_review_proposal_tax_components",
+            "uq_allocation_review_proposal_finalization": "allocation_review_proposal_finalizations",
+        }[signature.name]
+        changed = _repair_named_index(conn, table=table, signature=signature) or changed
+
+    changed = _ensure_allocation_review_proposal_guards(conn) or changed
+    return changed
+
+
 def _ensure_allocation_history_guards(conn) -> bool:
     """Install canonical append-only, domain, finalization, and cash-row guards."""
     tables = (
@@ -3728,6 +3897,8 @@ def run_company_migrations(
             applied.append("schema:allocation_history")
         if _ensure_allocation_batch_schema(conn):
             applied.append("schema:allocation_batches")
+        if _ensure_allocation_review_proposal_schema(conn):
+            applied.append("schema:allocation_review_proposals")
 
         # 4. Repair every missing/wrong model index plus the migration-owned
         # partial unique indexes by full signature, never by name alone.

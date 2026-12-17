@@ -1533,6 +1533,114 @@ class AllocationBatchFinalization(CompanyBase):
     finalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class AllocationReviewProposal(CompanyBase):
+    __tablename__ = "allocation_review_proposals"
+    __table_args__ = (
+        Index("ix_allocation_review_proposals_company_id", "company_id"),
+        Index("ix_allocation_review_proposals_proposer", "proposer_subject_id"),
+        Index("ix_allocation_review_proposals_transaction", "bank_transaction_id", "expected_prior_version"),
+        Index("ix_allocation_review_proposals_expiry", "expires_at"),
+        UniqueConstraint("company_id", "company_generation", "idempotency_key", name="uq_allocation_review_proposal_idempotency"),
+        UniqueConstraint("company_id", "company_generation", "intent_hash", name="uq_allocation_review_proposal_intent"),
+        CheckConstraint("length(trim(reason)) > 0", name="ck_allocation_review_proposal_reason_nonblank"),
+        CheckConstraint("length(trim(evidence_reference)) > 0", name="ck_allocation_review_proposal_evidence_nonblank"),
+        CheckConstraint("length(intent_hash) = 64", name="ck_allocation_review_proposal_intent_hash_length"),
+        CheckConstraint("length(proposal_hash) = 64", name="ck_allocation_review_proposal_hash_length"),
+        CheckConstraint("expires_at > created_at", name="ck_allocation_review_expires_after_created"),
+        CheckConstraint("operation IN ('allocation_correction','allocation_reversal','allocation_reallocation')", name="ck_allocation_review_proposal_operation"),
+        CheckConstraint("length(intent_hash)=64 AND intent_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_proposal_intent_sha256"),
+        CheckConstraint("length(proposal_hash)=64 AND proposal_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_proposal_sha256"),
+        CheckConstraint("(residual_cents=0 AND residual_account_id IS NULL) OR (residual_cents>0 AND residual_account_id IS NOT NULL)", name="ck_allocation_review_proposal_residual_account"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    company_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    proposer_subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    proposer_membership_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    bank_transaction_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    operation: Mapped[str] = mapped_column(String(40), nullable=False)
+    expected_prior_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_date: Mapped[date] = mapped_column(Date, nullable=False)
+    baseline_finalization_id: Mapped[int | None] = mapped_column(Integer)
+    bank_cash_snapshot_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    residual_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    residual_account_id: Mapped[int | None] = mapped_column(Integer)
+    evidence_reference: Mapped[str] = mapped_column(String(500), nullable=False)
+    evidence_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+    canonicalization_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    intent_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    proposal_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AllocationReviewProposalLine(CompanyBase):
+    __tablename__ = "allocation_review_proposal_lines"
+    __table_args__ = (
+        Index("ix_allocation_review_proposal_lines_order", "proposal_id", "line_order"),
+        UniqueConstraint("proposal_id", "line_order", name="uq_allocation_review_proposal_line_order"),
+        UniqueConstraint("proposal_id", "source_kind", "invoice_or_bill_id", name="uq_allocation_review_proposal_line_identity"),
+        CheckConstraint("line_order >= 0", name="ck_allocation_review_proposal_line_order"),
+        CheckConstraint("source_kind IN ('invoice', 'bill')", name="ck_allocation_review_proposal_line_source_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[int] = mapped_column(ForeignKey("allocation_review_proposals.id", ondelete="RESTRICT"), nullable=False)
+    line_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    invoice_or_bill_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    gross_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    gst_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class AllocationReviewProposalTaxComponent(CompanyBase):
+    __tablename__ = "allocation_review_proposal_tax_components"
+    __table_args__ = (
+        Index("ix_allocation_review_proposal_components_order", "proposal_line_id", "component_order"),
+        UniqueConstraint("proposal_line_id", "tax_code", name="uq_allocation_review_proposal_component_tax_code"),
+        UniqueConstraint("proposal_line_id", "component_order", name="uq_allocation_review_proposal_component_order"),
+        CheckConstraint("tax_code IN ('standard', 'gst_free', 'input_taxed', 'capital', 'none')", name="ck_allocation_review_proposal_component_tax_code"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_line_id: Mapped[int] = mapped_column(ForeignKey("allocation_review_proposal_lines.id", ondelete="RESTRICT"), nullable=False)
+    component_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    tax_code: Mapped[str] = mapped_column(String(20), nullable=False)
+    gross_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    gst_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class AllocationReviewProposalFinalization(CompanyBase):
+    __tablename__ = "allocation_review_proposal_finalizations"
+    __table_args__ = (
+        UniqueConstraint("proposal_id", name="uq_allocation_review_proposal_finalization"),
+        CheckConstraint("line_count >= 0", name="ck_allocation_review_proposal_finalization_line_count"),
+        CheckConstraint("component_count >= 0", name="ck_allocation_review_proposal_finalization_component_count"),
+        CheckConstraint("length(proposal_hash) = 64", name="ck_allocation_review_proposal_finalization_hash_length"),
+        CheckConstraint("finalized_at >= created_at", name="ck_allocation_review_proposal_finalization_time"),
+        CheckConstraint("length(proposal_hash)=64 AND proposal_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_proposal_finalization_sha256"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[int] = mapped_column(ForeignKey("allocation_review_proposals.id", ondelete="RESTRICT"), nullable=False)
+    line_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    component_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_allocated_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_gst_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    residual_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    bank_cash_snapshot_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    before_vector_json: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_after_vector_json: Mapped[str] = mapped_column(Text, nullable=False)
+    vector_diff_json: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    proposal_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class PaymentReconciliationEvent(CompanyBase):
     """Immutable record of a fail-safe legacy payment repair at upgrade."""
 

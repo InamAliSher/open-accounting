@@ -107,6 +107,27 @@ class BatchWriteResult:
     finalization_integrity_hash: str
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedAllocationIntent:
+    operation: str
+    bank_transaction_id: int
+    effective_date: date
+    expected_prior_version: int
+    lines: tuple[AllocationLineSpec, ...]
+    residual_cents: int
+    residual_account_id: int | None
+    baseline_finalization_id: int
+    bank_cash_snapshot_cents: int
+    before_vector: tuple[tuple[str, str, int, int], ...]
+    requested_after_vector: tuple[tuple[str, str, int, int], ...]
+    vector_diff: tuple[tuple[str, str, int, int], ...]
+    normalized_tax_components: tuple[tuple[str, int, int], ...]
+    evidence_reference: str
+    evidence_digest: str
+    reason: str
+    canonicalization_version: str = "allocation-review-v1"
+
+
 def parse_exact_money(value: Decimal | str | int, *, allow_negative: bool = False) -> int:
     """Parse a money value to exact integer cents.
 
@@ -255,6 +276,102 @@ def _require_open_effective_date(
         _PeriodLockSnapshot(books_locked_through),
         _effective_date(effective_date),
         operation=operation,
+    )
+
+
+def prepare_allocation_intent(
+    *,
+    db: Session,
+    bank_transaction_id: int,
+    operation: str,
+    effective_date: date | datetime | str,
+    expected_prior_version: int,
+    lines: Sequence[AllocationLineSpec | dict[str, Any]],
+    residual_cents: int,
+    residual_account_id: int | None,
+    baseline_finalization_id: int,
+    books_locked_through: date | None | object,
+    knowledge_as_of: date | datetime | str,
+    evidence_reference: str | None = None,
+    evidence_digest: str | None = None,
+    reason: str | None = None,
+) -> PreparedAllocationIntent:
+    """Prepare an immutable allocation-change request without writing any rows."""
+    _require_open_effective_date(effective_date, books_locked_through, operation=f"write an {operation.replace('_', ' ')}")
+    if not isinstance(expected_prior_version, int) or isinstance(expected_prior_version, bool):
+        raise StaleVersionError("expected_prior_version must be a non-negative integer")
+    if expected_prior_version < 0:
+        raise StaleVersionError("expected_prior_version must be a non-negative integer")
+
+    if operation not in {"allocation_correction", "allocation_reversal", "allocation_reallocation"}:
+        raise InvalidAllocationStateError("invalid allocation operation")
+
+    normalized_lines = tuple(_normalize_line(line) for line in lines)
+    for line in normalized_lines:
+        if line.source_kind not in {"invoice", "bill"}:
+            raise InvalidAllocationStateError("invalid allocation source kind")
+        if any(code not in {"standard", "gst_free", "input_taxed", "capital", "none"} for code, _gross, _gst in line.tax_components):
+            raise InvalidAllocationStateError("invalid allocation tax code")
+        codes = [code for code, _gross, _gst in line.tax_components]
+        if len(codes) != len(set(codes)):
+            raise InvalidAllocationStateError("duplicate tax code in allocation line")
+    if len({(line.source_kind, line.invoice_or_bill_id) for line in normalized_lines}) != len(normalized_lines):
+        raise InvalidAllocationStateError("duplicate allocation document in after-state")
+
+    bank_cash_cents = parse_exact_money(
+        db.execute(
+            text("SELECT CAST(amount AS TEXT) FROM bank_transactions WHERE id=:id"),
+            {"id": bank_transaction_id},
+        ).scalar_one(),
+    )
+    total_allocated = sum(line.gross_cents for line in normalized_lines)
+    residual = _require_cents(residual_cents, "residual_cents")
+    if (residual == 0) != (residual_account_id is None):
+        raise InvalidAllocationStateError(
+            "Residual account is required only when residual cents are greater than zero"
+        )
+    if bank_cash_cents != total_allocated + residual:
+        raise InvalidAllocationStateError(
+            "Allocation total and residual must reconcile to exact bank cash cents"
+        )
+
+    _validate_priors(db, bank_transaction_id, expected_prior_version)
+    before_projection = _derive_before_projection(
+        db,
+        bank_transaction_id=bank_transaction_id,
+        expected_prior_version=expected_prior_version,
+        effective_date=effective_date,
+        recorded_at=knowledge_as_of,
+        linked_prior_batch_id=None,
+    )
+    before_vector = _projected_vector(before_projection.ordered_allocation_lines)
+    requested_after_vector = _vector_for_lines(normalized_lines)
+    vector_diff = _vector_delta(before_vector, requested_after_vector)
+    if not normalized_lines and operation != "allocation_reversal":
+        raise InvalidAllocationStateError("A batch must contain a complete after-state allocation line set")
+
+    normalized_tax_components = tuple(sorted(
+        (tax_code, gross, gst)
+        for line in normalized_lines
+        for tax_code, gross, gst in line.tax_components
+    ))
+    return PreparedAllocationIntent(
+        operation=operation,
+        bank_transaction_id=bank_transaction_id,
+        effective_date=_effective_date(effective_date),
+        expected_prior_version=expected_prior_version,
+        lines=normalized_lines,
+        residual_cents=residual,
+        residual_account_id=residual_account_id,
+        baseline_finalization_id=baseline_finalization_id,
+        bank_cash_snapshot_cents=bank_cash_cents,
+        before_vector=before_vector,
+        requested_after_vector=requested_after_vector,
+        vector_diff=vector_diff,
+        normalized_tax_components=normalized_tax_components,
+        evidence_reference=str(evidence_reference or ""),
+        evidence_digest=str(evidence_digest or ""),
+        reason=str(reason or ""),
     )
 
 
@@ -421,7 +538,10 @@ def _derive_before_projection(
     elif (
         projection.source != "finalized_batch"
         or projection.selected_batch_version != expected_prior_version
-        or projection.selected_batch_id != linked_prior_batch_id
+        or (
+            linked_prior_batch_id is not None
+            and projection.selected_batch_id != linked_prior_batch_id
+        )
     ):
         raise UncertainProjectionError("Allocation before-state is not the immediately prior finalized batch")
     return projection
@@ -514,6 +634,24 @@ def _normalize_vector(
         (source_kind, tax_code, gross, gst)
         for (source_kind, tax_code), (gross, gst) in totals.items()
     ))
+
+
+def _vector_delta(
+    before: Sequence[tuple[str, str, int, int]],
+    after: Sequence[tuple[str, str, int, int]],
+) -> tuple[tuple[str, str, int, int], ...]:
+    before_map = {(source_kind, tax_code): (gross, gst) for source_kind, tax_code, gross, gst in before}
+    after_map = {(source_kind, tax_code): (gross, gst) for source_kind, tax_code, gross, gst in after}
+    keys = sorted(set(before_map) | set(after_map))
+    diff: list[tuple[str, str, int, int]] = []
+    for source_kind, tax_code in keys:
+        before_gross, before_gst = before_map.get((source_kind, tax_code), (0, 0))
+        after_gross, after_gst = after_map.get((source_kind, tax_code), (0, 0))
+        delta_gross = after_gross - before_gross
+        delta_gst = after_gst - before_gst
+        if delta_gross != 0 or delta_gst != 0:
+            diff.append((source_kind, tax_code, delta_gross, delta_gst))
+    return tuple(diff)
 
 
 def _current_latest_batch(db: Session, bank_transaction_id: int) -> dict[str, Any] | None:
