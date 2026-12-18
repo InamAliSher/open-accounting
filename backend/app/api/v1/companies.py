@@ -13,6 +13,7 @@ from ...db.company import (
     init_company_db,
 )
 from ...db.errors import DataRecoveryRequiredError
+from ...db.master import begin_master_immediate
 from ...deps import get_master_db, require_company_identity
 from ...models.master import Company
 from ...models.company import BankTransaction
@@ -38,6 +39,7 @@ def create_company(payload: CompanyCreate, db: Session = Depends(get_master_db))
 
 
 def _create_company_locked(payload: CompanyCreate, db: Session):
+    begin_master_immediate(db)
     if db.get(Company, payload.id) is not None:
         raise HTTPException(status_code=409, detail=f"Company id '{payload.id}' already exists")
     company_dir = settings.company_dir(payload.id)
@@ -145,6 +147,7 @@ def update_company(
     db: Session = Depends(get_master_db),
 ):
     with company_lifecycle_lock(company_id):
+        begin_master_immediate(db)
         company = db.get(Company, company_id)
         if company is None:
             raise HTTPException(status_code=404, detail="Company not found")
@@ -273,6 +276,7 @@ def _delete_company_locked(
     x_company_generation: str | None,
     db: Session,
 ):
+    begin_master_immediate(db)
     company = db.get(Company, company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")

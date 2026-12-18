@@ -88,6 +88,18 @@ MIGRATION_INDEX_SIGNATURES: dict[str, tuple[SQLiteIndexSignature, ...]] = {
             unique=True,
         ),
     ),
+    "allocation_review_decisions": (
+        SQLiteIndexSignature(
+            "uq_allocation_review_decision_proposal",
+            ("proposal_id",),
+            unique=True,
+        ),
+        SQLiteIndexSignature(
+            "uq_allocation_review_decision_idempotency",
+            ("company_id", "company_generation", "idempotency_key"),
+            unique=True,
+        ),
+    ),
 }
 
 # These indexes belong only to the master authorization registry. Keep this
