@@ -4,7 +4,8 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
 from uuid import uuid4
 
 from ..config import settings
@@ -544,6 +545,30 @@ def _enable_sqlite_fk(dbapi_connection, _):
 
 
 MasterSession = sessionmaker(bind=master_engine, autoflush=False, autocommit=False, future=True)
+
+
+class MasterCoordinationError(RuntimeError):
+    """The master SQLite writer lock could not be acquired safely."""
+
+
+def begin_master_immediate(db: Session) -> None:
+    """Acquire the master SQLite writer lock before reading coordination state."""
+    if db.get_bind().dialect.name != "sqlite":
+        raise MasterCoordinationError("Master coordination requires SQLite")
+    if db.get_transaction() is not None:
+        raise MasterCoordinationError(
+            "Master coordination must start before any master-database read or write"
+        )
+    try:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    except DBAPIError as exc:
+        db.rollback()
+        raise MasterCoordinationError(
+            "Could not acquire the master coordination lock; operation failed closed"
+        ) from exc
+    if db.get_transaction() is None:  # pragma: no cover - connection starts a root transaction
+        db.rollback()
+        raise MasterCoordinationError("Master coordination lock was not retained")
 
 
 def init_master_db(*, allow_create: bool = False) -> list[str]:

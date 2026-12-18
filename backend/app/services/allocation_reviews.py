@@ -3,16 +3,24 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..db.company import begin_sqlite_immediate
+from ..db.decision_hash import canonical_decision_hash, decision_hash_payload
 from .allocation_batches import PreparedAllocationIntent, prepare_allocation_intent
-from .authorization import AuthorizedCompanyPrincipal, CompanyContext
+from .allocation_batches import _MISSING_LOCK_CONTEXT
+from .authorization import (
+    AuthenticatedPrincipal,
+    AuthorizedCompanyPrincipal,
+    CompanyContext,
+    require_allocation_review_capability,
+)
 
 
 class AllocationReviewProposalConflictError(ValueError):
@@ -39,9 +47,22 @@ class ProposalIntegrityError(AllocationReviewProposalValidationError):
     pass
 
 
+class AllocationReviewDecisionConflictError(AllocationReviewProposalConflictError):
+    pass
+
+
+class AllocationReviewDecisionValidationError(AllocationReviewProposalValidationError):
+    pass
+
+
+class AllocationReviewDecisionIntegrityError(AllocationReviewDecisionValidationError):
+    pass
+
+
 _ALLOCATION_REVIEW_PROPOSAL_TTL = timedelta(hours=24)
 _CANONICAL_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.(\d{6})$")
 _LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DECISION_TYPES = frozenset({"approved", "rejected"})
 
 
 def _canonical_json(value: Any) -> str:
@@ -98,6 +119,24 @@ class AllocationReviewProposalResult:
     expected_prior_version: int
     intent_hash: str
     proposal_hash: str
+    replayed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AllocationReviewDecisionResult:
+    decision_id: int
+    proposal_id: int
+    proposal_hash: str
+    intent_hash: str
+    decision_type: str
+    reviewer_subject_id: str
+    reviewer_membership_id: int
+    company_id: str
+    company_generation: int
+    reason: str
+    decided_at: str
+    idempotency_key: str
+    decision_hash: str
     replayed: bool = False
 
 
@@ -158,11 +197,20 @@ _FINALIZATION_COLUMNS = frozenset({
     "residual_cents", "bank_cash_snapshot_cents", "before_vector_json", "requested_after_vector_json",
     "vector_diff_json", "canonical_payload_json", "proposal_hash", "created_at", "finalized_at",
 })
+_DECISION_COLUMNS = frozenset({
+    "id", "proposal_id", "proposal_hash", "intent_hash", "decision_type",
+    "reviewer_subject_id", "reviewer_membership_id", "company_id",
+    "company_generation", "reason", "decided_at", "idempotency_key", "decision_hash",
+})
 _TAX_CODES = frozenset({"standard", "gst_free", "input_taxed", "capital", "none"})
 
 
 def _integrity_error(message: str) -> ProposalIntegrityError:
     return ProposalIntegrityError(f"Existing proposal {message}")
+
+
+def _decision_integrity_error(message: str) -> AllocationReviewDecisionIntegrityError:
+    return AllocationReviewDecisionIntegrityError(f"Existing allocation-review decision {message}")
 
 
 def _stored_int(value: Any, field: str, *, minimum: int | None = None) -> int:
@@ -515,7 +563,581 @@ def _validate_complete_replay(
     canonical_payload = _stored_json(final_row["canonical_payload_json"], "canonical_payload_json")
     if not isinstance(canonical_payload, dict) or canonical_payload != expected_payload:
         raise _integrity_error("canonical payload has missing, extra, or mismatched fields")
-    return {**expected_payload, "created_at_datetime": created_at}
+    return {
+        **expected_payload,
+        "created_at_datetime": created_at,
+        "expires_at_datetime": expires_at,
+    }
+
+
+def _decision_hash_payload(values: dict[str, Any]) -> dict[str, Any]:
+    return decision_hash_payload(values)
+
+
+def _load_sealed_proposal(
+    db: Session,
+    *,
+    proposal_id: int,
+    company_id: str,
+    company_generation: int,
+) -> dict[str, Any]:
+    row = db.execute(
+        text("SELECT idempotency_key FROM allocation_review_proposals WHERE id=:id"),
+        {"id": proposal_id},
+    ).mappings().first()
+    if row is None:
+        raise _integrity_error("parent row is missing")
+    proposal_key = _stored_text(row["idempotency_key"], "idempotency_key")
+    if not proposal_key or proposal_key.strip() != proposal_key or len(proposal_key) > 128:
+        raise _integrity_error("idempotency key is malformed")
+    try:
+        return _validate_complete_replay(
+            db,
+            proposal_id=proposal_id,
+            company_id=company_id,
+            company_generation=company_generation,
+            idempotency_key=proposal_key,
+        )
+    except ProposalIntegrityError:
+        raise
+    except Exception as exc:
+        raise _integrity_error("could not be completely verified") from exc
+
+
+def _validated_decision_row(row: Any) -> dict[str, Any]:
+    if row is None or set(row) != _DECISION_COLUMNS:
+        raise _decision_integrity_error("row is missing or has unexpected fields")
+    values = {
+        "id": _stored_int(row["id"], "id", minimum=1),
+        "proposal_id": _stored_int(row["proposal_id"], "proposal_id", minimum=1),
+        "proposal_hash": _stored_text(row["proposal_hash"], "proposal_hash"),
+        "intent_hash": _stored_text(row["intent_hash"], "intent_hash"),
+        "decision_type": _stored_text(row["decision_type"], "decision_type"),
+        "reviewer_subject_id": _stored_text(row["reviewer_subject_id"], "reviewer_subject_id"),
+        "reviewer_membership_id": _stored_int(row["reviewer_membership_id"], "reviewer_membership_id", minimum=1),
+        "company_id": _stored_text(row["company_id"], "company_id"),
+        "company_generation": _stored_int(row["company_generation"], "company_generation", minimum=0),
+        "reason": _stored_text(row["reason"], "reason"),
+        "idempotency_key": _stored_text(row["idempotency_key"], "idempotency_key"),
+        "decision_hash": _stored_text(row["decision_hash"], "decision_hash"),
+    }
+    _stored_timestamp(row["decided_at"], "decided_at")
+    values["decided_at"] = row["decided_at"]
+    if values["decision_type"] not in _DECISION_TYPES:
+        raise _decision_integrity_error("decision_type is invalid")
+    if not values["reviewer_subject_id"] or values["reviewer_subject_id"].strip() != values["reviewer_subject_id"]:
+        raise _decision_integrity_error("reviewer subject is malformed")
+    if len(values["reviewer_subject_id"]) > 128 or re.search(r"\s", values["reviewer_subject_id"]):
+        raise _decision_integrity_error("reviewer subject is malformed")
+    if not values["company_id"] or values["company_id"].strip() != values["company_id"]:
+        raise _decision_integrity_error("company ID is malformed")
+    if len(values["company_id"]) > 32 or re.search(r"\s", values["company_id"]):
+        raise _decision_integrity_error("company ID is malformed")
+    if not values["reason"] or values["reason"].strip() != values["reason"] or len(values["reason"]) > 1000:
+        raise _decision_integrity_error("reason is malformed")
+    if not values["idempotency_key"] or values["idempotency_key"].strip() != values["idempotency_key"] or len(values["idempotency_key"]) > 128:
+        raise _decision_integrity_error("idempotency key is malformed")
+    if not _LOWER_SHA256_RE.fullmatch(values["proposal_hash"]):
+        raise _decision_integrity_error("proposal_hash is malformed")
+    if not _LOWER_SHA256_RE.fullmatch(values["intent_hash"]):
+        raise _decision_integrity_error("intent_hash is malformed")
+    if not _LOWER_SHA256_RE.fullmatch(values["decision_hash"]):
+        raise _decision_integrity_error("decision_hash is malformed")
+    if canonical_decision_hash(values) != values["decision_hash"]:
+        raise _decision_integrity_error("hash does not match canonical authority content")
+    return values
+
+
+def _verify_decision_and_proposal(db: Session, row: Any) -> dict[str, Any]:
+    values = _validated_decision_row(row)
+    sealed = _load_sealed_proposal(
+        db,
+        proposal_id=values["proposal_id"],
+        company_id=values["company_id"],
+        company_generation=values["company_generation"],
+    )
+    if (
+        values["proposal_hash"] != sealed["proposal_hash"]
+        or values["intent_hash"] != sealed["intent_hash"]
+    ):
+        raise _decision_integrity_error("is not bound to the exact sealed proposal hashes")
+    if values["reviewer_subject_id"] == sealed["proposer_subject_id"]:
+        raise _decision_integrity_error("violates stable-subject separation of duties")
+    return {**values, "sealed_proposal": sealed}
+
+
+def _decision_result(values: dict[str, Any], *, replayed: bool) -> AllocationReviewDecisionResult:
+    return AllocationReviewDecisionResult(
+        decision_id=values["id"],
+        proposal_id=values["proposal_id"],
+        proposal_hash=values["proposal_hash"],
+        intent_hash=values["intent_hash"],
+        decision_type=values["decision_type"],
+        reviewer_subject_id=values["reviewer_subject_id"],
+        reviewer_membership_id=values["reviewer_membership_id"],
+        company_id=values["company_id"],
+        company_generation=values["company_generation"],
+        reason=values["reason"],
+        decided_at=values["decided_at"],
+        idempotency_key=values["idempotency_key"],
+        decision_hash=values["decision_hash"],
+        replayed=replayed,
+    )
+
+
+def _read_allocation_review_decision(
+    db: Session,
+    *,
+    decision_id: int,
+    company_context: CompanyContext,
+) -> AllocationReviewDecisionResult:
+    """Read and verify a decision and its referenced sealed proposal."""
+    if not isinstance(company_context, CompanyContext):
+        raise AllocationReviewDecisionValidationError("company_context must be a CompanyContext")
+    if type(decision_id) is not int or decision_id < 1:
+        raise AllocationReviewDecisionValidationError("decision_id must be a positive integer")
+    row = db.execute(
+        text("SELECT * FROM allocation_review_decisions WHERE id=:id"),
+        {"id": decision_id},
+    ).mappings().first()
+    if row is None:
+        raise AllocationReviewDecisionValidationError("decision does not exist")
+    values = _verify_decision_and_proposal(db, row)
+    if (
+        values["company_id"] != company_context.company_id
+        or values["company_generation"] != company_context.generation
+    ):
+        raise AllocationReviewDecisionValidationError("decision company scope mismatch")
+    return _decision_result(values, replayed=False)
+
+
+def _validate_reviewer(
+    authorized_reviewer: AuthorizedCompanyPrincipal,
+    company_context: CompanyContext,
+) -> None:
+    if type(authorized_reviewer) is not AuthorizedCompanyPrincipal:
+        raise AllocationReviewDecisionValidationError(
+            "authorized_reviewer must be an AuthorizedCompanyPrincipal"
+        )
+    if authorized_reviewer.capability != "allocation_review_decide":
+        raise AllocationReviewDecisionValidationError(
+            "Principal lacks the allocation_review_decide capability"
+        )
+    if not isinstance(company_context, CompanyContext):
+        raise AllocationReviewDecisionValidationError("company_context must be a CompanyContext")
+    if (
+        authorized_reviewer.company_id != company_context.company_id
+        or authorized_reviewer.company_generation != company_context.generation
+    ):
+        raise AllocationReviewDecisionValidationError("Authorized reviewer company scope mismatch")
+    if type(authorized_reviewer.company_generation) is not int or authorized_reviewer.company_generation < 0:
+        raise AllocationReviewDecisionValidationError("reviewer company generation is malformed")
+    if not isinstance(authorized_reviewer.authorization_at, datetime):
+        raise AllocationReviewDecisionValidationError("reviewer authorization snapshot timestamp is malformed")
+    subject_id = authorized_reviewer.subject_id
+    if (
+        not isinstance(subject_id, str)
+        or not subject_id
+        or subject_id != subject_id.strip()
+        or len(subject_id) > 128
+        or re.search(r"\s", subject_id)
+    ):
+        raise AllocationReviewDecisionValidationError("reviewer subject ID is malformed")
+    if type(authorized_reviewer.membership_id) is not int or authorized_reviewer.membership_id < 1:
+        raise AllocationReviewDecisionValidationError("reviewer membership ID is malformed")
+
+
+def _validate_live_proposal_state(
+    db: Session,
+    *,
+    sealed: dict[str, Any],
+    books_locked_through: date | None | object,
+    knowledge_as_of: datetime,
+) -> None:
+    finalization = sealed["finalization"]
+    lines = [
+        {
+            "source_kind": line["source_kind"],
+            "invoice_or_bill_id": line["invoice_or_bill_id"],
+            "gross_cents": line["gross_cents"],
+            "gst_cents": line["gst_cents"],
+            "tax_components": [
+                (component["tax_code"], component["gross_cents"], component["gst_cents"])
+                for component in line["tax_components"]
+            ],
+        }
+        for line in sealed["lines"]
+    ]
+    try:
+        prepared = prepare_allocation_intent(
+            db=db,
+            bank_transaction_id=sealed["bank_transaction_id"],
+            operation=sealed["operation"],
+            effective_date=sealed["effective_date"],
+            expected_prior_version=sealed["expected_prior_version"],
+            lines=lines,
+            residual_cents=sealed["residual_cents"],
+            residual_account_id=sealed["residual_account_id"],
+            baseline_finalization_id=sealed["baseline_finalization_id"],
+            books_locked_through=books_locked_through,
+            knowledge_as_of=knowledge_as_of,
+            evidence_reference=sealed["evidence_reference"],
+            evidence_digest=sealed["evidence_digest"],
+            reason=sealed["reason"],
+        )
+    except Exception as exc:
+        raise AllocationReviewDecisionValidationError(
+            "Proposal is expired, stale, locked, or no longer matches authoritative financial state"
+        ) from exc
+    if (
+        prepared.bank_cash_snapshot_cents != sealed["bank_cash_snapshot_cents"]
+        or [list(item) for item in prepared.before_vector] != finalization["before_vector"]
+        or [list(item) for item in prepared.requested_after_vector] != finalization["requested_after_vector"]
+        or [list(item) for item in prepared.vector_diff] != finalization["vector_diff"]
+    ):
+        raise AllocationReviewDecisionValidationError(
+            "Proposal no longer matches authoritative allocation or bank-cash state"
+        )
+
+
+def _record_allocation_review_decision(
+    db: Session,
+    *,
+    authorized_reviewer: AuthorizedCompanyPrincipal,
+    company_context: CompanyContext,
+    proposal_id: int,
+    decision_type: str,
+    reason: str,
+    idempotency_key: str,
+    books_locked_through: date | None | object = _MISSING_LOCK_CONTEXT,
+) -> AllocationReviewDecisionResult:
+    """Low-level decision writer. Only the trusted coordinator may call this."""
+    _validate_reviewer(authorized_reviewer, company_context)
+    if type(proposal_id) is not int or proposal_id < 1:
+        raise AllocationReviewDecisionValidationError("proposal_id must be a positive integer")
+    if not isinstance(decision_type, str) or decision_type not in _DECISION_TYPES:
+        raise AllocationReviewDecisionValidationError("decision_type must be approved or rejected")
+    if not isinstance(reason, str) or not reason.strip() or reason != reason.strip() or len(reason) > 1000:
+        raise AllocationReviewDecisionValidationError("reason must be canonical, nonblank, and at most 1000 characters")
+    if (
+        not isinstance(idempotency_key, str)
+        or not idempotency_key.strip()
+        or idempotency_key != idempotency_key.strip()
+        or len(idempotency_key) > 128
+    ):
+        raise AllocationReviewDecisionValidationError("idempotency_key must be canonical, nonblank, and at most 128 characters")
+    if books_locked_through is _MISSING_LOCK_CONTEXT:
+        raise AllocationReviewDecisionValidationError("a fresh books_locked_through snapshot is required")
+    if isinstance(books_locked_through, datetime):
+        books_locked_through = books_locked_through.date()
+    if books_locked_through is not None and not isinstance(books_locked_through, date):
+        raise AllocationReviewDecisionValidationError("books_locked_through must be a date or None")
+
+    begin_sqlite_immediate(db)
+    matches = db.execute(
+        text(
+            "SELECT * FROM allocation_review_decisions WHERE proposal_id=:proposal_id "
+            "OR (company_id=:company_id AND company_generation=:company_generation "
+            "AND idempotency_key=:idempotency_key) ORDER BY id"
+        ),
+        {
+            "proposal_id": proposal_id,
+            "company_id": company_context.company_id,
+            "company_generation": company_context.generation,
+            "idempotency_key": idempotency_key,
+        },
+    ).mappings().all()
+    if len(matches) > 2:
+        raise _decision_integrity_error("has multiple conflicting uniqueness matches")
+    verified = [_verify_decision_and_proposal(db, row) for row in matches]
+    for existing in verified:
+        if existing["company_id"] == company_context.company_id and existing["company_generation"] == company_context.generation:
+            continue
+        if existing["proposal_id"] == proposal_id:
+            raise AllocationReviewDecisionConflictError("Proposal already has a decision in another company scope")
+
+    by_proposal = [item for item in verified if item["proposal_id"] == proposal_id]
+    by_key = [
+        item for item in verified
+        if item["company_id"] == company_context.company_id
+        and item["company_generation"] == company_context.generation
+        and item["idempotency_key"] == idempotency_key
+    ]
+    if by_proposal or by_key:
+        if len(by_proposal) == 1 and len(by_key) == 1 and by_proposal[0]["id"] == by_key[0]["id"]:
+            existing = by_proposal[0]
+            semantic_match = (
+                existing["decision_type"] == decision_type
+                and existing["reviewer_subject_id"] == authorized_reviewer.subject_id
+                and existing["reviewer_membership_id"] == authorized_reviewer.membership_id
+                and existing["company_id"] == company_context.company_id
+                and existing["company_generation"] == company_context.generation
+                and existing["reason"] == reason
+                and existing["idempotency_key"] == idempotency_key
+            )
+            if semantic_match:
+                return _decision_result(existing, replayed=True)
+        raise AllocationReviewDecisionConflictError(
+            "Proposal or scoped idempotency key is already bound to a different decision"
+        )
+
+    sealed = _load_sealed_proposal(
+        db,
+        proposal_id=proposal_id,
+        company_id=company_context.company_id,
+        company_generation=company_context.generation,
+    )
+    if authorized_reviewer.subject_id == sealed["proposer_subject_id"]:
+        raise AllocationReviewDecisionValidationError("A proposer may not decide their own allocation proposal")
+
+    decided_at = _coerce_clock()
+    if _as_utc(authorized_reviewer.authorization_at) > decided_at:
+        raise AllocationReviewDecisionValidationError("reviewer authorization snapshot is from the future")
+    if decided_at >= sealed["expires_at_datetime"]:
+        raise AllocationReviewDecisionValidationError("Proposal has expired")
+    _validate_live_proposal_state(
+        db,
+        sealed=sealed,
+        books_locked_through=books_locked_through,
+        knowledge_as_of=decided_at,
+    )
+
+    values = {
+        "proposal_id": proposal_id,
+        "proposal_hash": sealed["proposal_hash"],
+        "intent_hash": sealed["intent_hash"],
+        "decision_type": decision_type,
+        "reviewer_subject_id": authorized_reviewer.subject_id,
+        "reviewer_membership_id": authorized_reviewer.membership_id,
+        "company_id": company_context.company_id,
+        "company_generation": company_context.generation,
+        "reason": reason,
+        "decided_at": _canonical_timestamp(decided_at),
+        "idempotency_key": idempotency_key,
+    }
+    decision_hash = canonical_decision_hash(values)
+    decision_id = db.execute(
+        text(
+            "INSERT INTO allocation_review_decisions (proposal_id, proposal_hash, intent_hash, decision_type, "
+            "reviewer_subject_id, reviewer_membership_id, company_id, company_generation, reason, decided_at, "
+            "idempotency_key, decision_hash) VALUES (:proposal_id, :proposal_hash, :intent_hash, :decision_type, "
+            ":reviewer_subject_id, :reviewer_membership_id, :company_id, :company_generation, :reason, :decided_at, "
+            ":idempotency_key, :decision_hash)"
+        ),
+        {**values, "decision_hash": decision_hash},
+    ).lastrowid
+    return _decision_result(
+        {"id": int(decision_id), **values, "decision_hash": decision_hash},
+        replayed=False,
+    )
+
+
+def _current_decision_authority(
+    master_db: Session,
+    *,
+    authenticated_reviewer: AuthenticatedPrincipal,
+    company_context: CompanyContext,
+    company_registry_generation_id: str,
+) -> tuple[AuthorizedCompanyPrincipal, date | None]:
+    from ..models.master import Company
+
+    if type(authenticated_reviewer) is not AuthenticatedPrincipal:
+        raise AllocationReviewDecisionValidationError(
+            "authenticated_reviewer must be a trusted AuthenticatedPrincipal"
+        )
+    if (
+        not isinstance(company_registry_generation_id, str)
+        or not company_registry_generation_id
+        or company_registry_generation_id != company_registry_generation_id.strip()
+    ):
+        raise AllocationReviewDecisionValidationError(
+            "company_registry_generation_id must be canonical and nonblank"
+        )
+    company = master_db.get(Company, company_context.company_id)
+    if company is None:
+        raise AllocationReviewDecisionValidationError("Company is not present in the master registry")
+    if company.generation_id != company_registry_generation_id:
+        raise AllocationReviewDecisionValidationError("Company registry generation mismatch")
+    operation_at = _coerce_clock()
+    reviewer = require_allocation_review_capability(
+        master_db,
+        authenticated_reviewer,
+        company_context,
+        "allocation_review_decide",
+        operation_at,
+    )
+    return reviewer, company.books_locked_through
+
+
+def _cleanup_coordinated_sessions(
+    company_db: Session | None,
+    master_db: Session | None,
+) -> None:
+    operational_error = sys.exception()
+    cleanup_errors: list[BaseException] = []
+    for session in (company_db, master_db):
+        if session is None:
+            continue
+        for cleanup in (session.rollback, session.close):
+            try:
+                cleanup()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+    if not cleanup_errors:
+        return
+
+    if operational_error is not None:
+        for error in cleanup_errors:
+            if hasattr(operational_error, "add_note"):
+                operational_error.add_note(f"Session cleanup also failed: {error!r}")
+        return
+
+    primary_error, *secondary_errors = cleanup_errors
+    for error in secondary_errors:
+        if hasattr(primary_error, "add_note"):
+            primary_error.add_note(f"Additional session cleanup failure: {error!r}")
+    raise primary_error
+
+
+def _coordinate_allocation_review_proposal(
+    *,
+    master_session_factory: Callable[[], Session],
+    company_session_factory: Callable[[str], Session],
+    authenticated_reviewer: AuthenticatedPrincipal,
+    company_context: CompanyContext,
+    company_registry_generation_id: str,
+    proposal_id: int,
+    decision_type: str,
+    reason: str,
+    idempotency_key: str,
+) -> AllocationReviewDecisionResult:
+    """Coordinate current master authorization and lock state through commit.
+
+    The coordinator owns both sessions' final commit/rollback. It holds a
+    master SQLite ``BEGIN IMMEDIATE`` transaction while resolving current
+    authorization and the period lock, then keeps that lock until the company
+    decision transaction commits or rolls back. This serializes all writers
+    to the same master SQLite file; it does not create a distributed atomic
+    transaction across the master and company databases.
+    """
+    if not isinstance(company_context, CompanyContext):
+        raise AllocationReviewDecisionValidationError("company_context must be a CompanyContext")
+    from ..db.company import company_lifecycle_lock
+    from ..db.master import begin_master_immediate
+
+    master_db: Session | None = None
+    company_db: Session | None = None
+    with company_lifecycle_lock(company_context.company_id):
+        try:
+            master_db = master_session_factory()
+            begin_master_immediate(master_db)
+            authorized_reviewer, books_locked_through = _current_decision_authority(
+                master_db,
+                authenticated_reviewer=authenticated_reviewer,
+                company_context=company_context,
+                company_registry_generation_id=company_registry_generation_id,
+            )
+            company_db = company_session_factory(company_context.company_id)
+            begin_sqlite_immediate(company_db)
+            result = _record_allocation_review_decision(
+                company_db,
+                authorized_reviewer=authorized_reviewer,
+                company_context=company_context,
+                proposal_id=proposal_id,
+                decision_type=decision_type,
+                reason=reason,
+                idempotency_key=idempotency_key,
+                books_locked_through=books_locked_through,
+            )
+            company_db.commit()
+            return result
+        finally:
+            _cleanup_coordinated_sessions(company_db, master_db)
+
+
+def decide_allocation_review_proposal(
+    *,
+    authenticated_reviewer: AuthenticatedPrincipal,
+    company_context: CompanyContext,
+    company_registry_generation_id: str,
+    proposal_id: int,
+    decision_type: str,
+    reason: str,
+    idempotency_key: str,
+) -> AllocationReviewDecisionResult:
+    """Use application-owned database factories for a coordinated decision."""
+    from ..db.company import company_session
+    from ..db.master import MasterSession
+
+    return _coordinate_allocation_review_proposal(
+        master_session_factory=MasterSession,
+        company_session_factory=company_session,
+        authenticated_reviewer=authenticated_reviewer,
+        company_context=company_context,
+        company_registry_generation_id=company_registry_generation_id,
+        proposal_id=proposal_id,
+        decision_type=decision_type,
+        reason=reason,
+        idempotency_key=idempotency_key,
+    )
+
+
+def _coordinate_read_allocation_review_decision(
+    *,
+    master_session_factory: Callable[[], Session],
+    company_session_factory: Callable[[str], Session],
+    authenticated_reviewer: AuthenticatedPrincipal,
+    company_context: CompanyContext,
+    company_registry_generation_id: str,
+    decision_id: int,
+) -> AllocationReviewDecisionResult:
+    """Read a decision only after current decision capability is resolved."""
+    if not isinstance(company_context, CompanyContext):
+        raise AllocationReviewDecisionValidationError("company_context must be a CompanyContext")
+    from ..db.company import company_lifecycle_lock
+    from ..db.master import begin_master_immediate
+
+    master_db: Session | None = None
+    company_db: Session | None = None
+    with company_lifecycle_lock(company_context.company_id):
+        try:
+            master_db = master_session_factory()
+            begin_master_immediate(master_db)
+            _current_decision_authority(
+                master_db,
+                authenticated_reviewer=authenticated_reviewer,
+                company_context=company_context,
+                company_registry_generation_id=company_registry_generation_id,
+            )
+            company_db = company_session_factory(company_context.company_id)
+            return _read_allocation_review_decision(
+                company_db,
+                decision_id=decision_id,
+                company_context=company_context,
+            )
+        finally:
+            _cleanup_coordinated_sessions(company_db, master_db)
+
+
+def read_allocation_review_decision(
+    *,
+    authenticated_reviewer: AuthenticatedPrincipal,
+    company_context: CompanyContext,
+    company_registry_generation_id: str,
+    decision_id: int,
+) -> AllocationReviewDecisionResult:
+    """Read with current authorization using application-owned DB factories."""
+    from ..db.company import company_session
+    from ..db.master import MasterSession
+
+    return _coordinate_read_allocation_review_decision(
+        master_session_factory=MasterSession,
+        company_session_factory=company_session,
+        authenticated_reviewer=authenticated_reviewer,
+        company_context=company_context,
+        company_registry_generation_id=company_registry_generation_id,
+        decision_id=decision_id,
+    )
 
 
 def create_allocation_review_proposal(

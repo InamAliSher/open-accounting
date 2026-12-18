@@ -1033,6 +1033,20 @@ _ALLOCATION_REVIEW_PROPOSAL_INDEXES = (
 )
 
 
+_ALLOCATION_REVIEW_DECISION_INDEXES = (
+    SQLiteIndexSignature(
+        "uq_allocation_review_decision_proposal",
+        ("proposal_id",),
+        unique=True,
+    ),
+    SQLiteIndexSignature(
+        "uq_allocation_review_decision_idempotency",
+        ("company_id", "company_generation", "idempotency_key"),
+        unique=True,
+    ),
+)
+
+
 def _ensure_allocation_review_proposal_guards(conn) -> bool:
     """Install or repair canonical append-only proposal guards."""
     changed = False
@@ -1160,6 +1174,77 @@ def _ensure_allocation_review_proposal_schema(conn) -> bool:
         changed = _repair_named_index(conn, table=table, signature=signature) or changed
 
     changed = _ensure_allocation_review_proposal_guards(conn) or changed
+    return changed
+
+
+def _ensure_allocation_review_decision_guards(conn) -> bool:
+    changed = False
+    table = "allocation_review_decisions"
+    if not _table_exists(conn, table):
+        return False
+    for operation in ("UPDATE", "DELETE"):
+        name = f"trg_{table}_no_{operation.lower()}"
+        sql = (
+            f'CREATE TRIGGER "{name}" BEFORE {operation} ON "{table}" '
+            "BEGIN SELECT RAISE(ABORT, 'Allocation review decisions are append-only'); END"
+        )
+        changed = _ensure_trigger(conn, name, sql) or changed
+    replace_conditions = (
+        "EXISTS (SELECT 1 FROM allocation_review_decisions WHERE id=NEW.id)",
+        "EXISTS (SELECT 1 FROM allocation_review_decisions WHERE proposal_id=NEW.proposal_id)",
+        "EXISTS (SELECT 1 FROM allocation_review_decisions WHERE company_id=NEW.company_id "
+        "AND company_generation=NEW.company_generation AND idempotency_key=NEW.idempotency_key)",
+    )
+    replace_sql = (
+        f'CREATE TRIGGER "trg_{table}_no_replace_insert" BEFORE INSERT ON "{table}" '
+        f'WHEN {" OR ".join(replace_conditions)} '
+        "BEGIN SELECT RAISE(ABORT, 'Allocation review decisions are append-only'); END"
+    )
+    changed = _ensure_trigger(conn, f"trg_{table}_no_replace_insert", replace_sql) or changed
+    hash_sql = (
+        'CREATE TRIGGER "trg_allocation_review_decisions_hash" '
+        "BEFORE INSERT ON allocation_review_decisions "
+        "WHEN NEW.decision_hash IS NOT allocation_review_decision_hash("
+        "NEW.proposal_id, NEW.proposal_hash, NEW.intent_hash, NEW.decision_type, "
+        "NEW.reviewer_subject_id, NEW.reviewer_membership_id, NEW.company_id, "
+        "NEW.company_generation, NEW.reason, NEW.decided_at, NEW.idempotency_key) "
+        "BEGIN SELECT RAISE(ABORT, 'Invalid allocation review decision hash'); END"
+    )
+    changed = _ensure_trigger(conn, "trg_allocation_review_decisions_hash", hash_sql) or changed
+    return changed
+
+
+def _ensure_allocation_review_decision_schema(conn) -> bool:
+    """Install the additive immutable-decision table without inferring populated data."""
+    from sqlalchemy import inspect as sqlalchemy_inspect
+
+    from .schema_sync import table_signature_mismatches
+
+    table_name = "allocation_review_decisions"
+    model_table = _load_company_model_tables()[table_name]
+    changed = False
+    if not _table_exists(conn, table_name):
+        model_table.create(conn, checkfirst=True)
+        changed = True
+    else:
+        mismatches = table_signature_mismatches(
+            conn, sqlalchemy_inspect(conn), model_table, include_indexes=False
+        )
+        if mismatches:
+            if _table_has_rows(conn, table_name):
+                raise DataRecoveryRequiredError(
+                    "Cannot safely repair incompatible populated allocation-review decision table; "
+                    "existing decision records were left untouched."
+                )
+            conn.execute(text(f'DROP TABLE "{table_name}"'))
+            model_table.create(conn, checkfirst=False)
+            changed = True
+
+    for signature in _ALLOCATION_REVIEW_DECISION_INDEXES:
+        changed = _repair_named_index(
+            conn, table=table_name, signature=signature
+        ) or changed
+    changed = _ensure_allocation_review_decision_guards(conn) or changed
     return changed
 
 
@@ -3770,6 +3855,12 @@ def run_company_migrations(
 
     Returns the list of step names that ran this call. Idempotent.
     """
+    from sqlalchemy import event
+
+    if not event.contains(engine, "connect", _register_decision_hash_on_connect):
+        event.listen(engine, "connect", _register_decision_hash_on_connect)
+    if not event.contains(engine, "checkout", _register_decision_hash_on_checkout):
+        event.listen(engine, "checkout", _register_decision_hash_on_checkout)
     _install_allocation_baseline_hash(engine)
     applied: list[str] = []
     backup_path, backup_reasons = _create_destructive_migration_backup(
@@ -3899,6 +3990,8 @@ def run_company_migrations(
             applied.append("schema:allocation_batches")
         if _ensure_allocation_review_proposal_schema(conn):
             applied.append("schema:allocation_review_proposals")
+        if _ensure_allocation_review_decision_schema(conn):
+            applied.append("schema:allocation_review_decisions")
 
         # 4. Repair every missing/wrong model index plus the migration-owned
         # partial unique indexes by full signature, never by name alone.
@@ -3957,3 +4050,17 @@ def run_company_migrations(
         _assert_sqlite_integrity(conn, context="company migrations")
 
     return applied
+
+
+def _register_decision_hash_on_connect(dbapi_connection, _connection_record) -> None:
+    from .decision_hash import register_allocation_review_decision_hash
+
+    register_allocation_review_decision_hash(dbapi_connection)
+
+
+def _register_decision_hash_on_checkout(
+    dbapi_connection, _connection_record, _connection_proxy
+) -> None:
+    from .decision_hash import register_allocation_review_decision_hash
+
+    register_allocation_review_decision_hash(dbapi_connection)

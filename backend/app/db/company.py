@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import settings
 from .base import CompanyBase
+from .decision_hash import register_allocation_review_decision_hash
 from .errors import DataRecoveryRequiredError
 
 
@@ -136,6 +137,7 @@ def _build_engine(company_id: str) -> Engine:
 
     @event.listens_for(engine, "connect")
     def _enable_fk(dbapi_connection, _):
+        register_allocation_review_decision_hash(dbapi_connection)
         cur = dbapi_connection.cursor()
         cur.execute("PRAGMA foreign_keys = ON")
         # WAL lets readers and one writer overlap; busy_timeout makes a

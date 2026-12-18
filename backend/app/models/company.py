@@ -1641,6 +1641,48 @@ class AllocationReviewProposalFinalization(CompanyBase):
     finalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class AllocationReviewDecision(CompanyBase):
+    __tablename__ = "allocation_review_decisions"
+    __table_args__ = (
+        UniqueConstraint("proposal_id", name="uq_allocation_review_decision_proposal"),
+        UniqueConstraint(
+            "company_id", "company_generation", "idempotency_key",
+            name="uq_allocation_review_decision_idempotency",
+        ),
+        CheckConstraint("decision_type IN ('approved', 'rejected')", name="ck_allocation_review_decision_type"),
+        CheckConstraint("reviewer_membership_id > 0", name="ck_allocation_review_decision_membership"),
+        CheckConstraint("company_generation >= 0", name="ck_allocation_review_decision_generation"),
+        CheckConstraint("length(trim(reason)) > 0 AND length(reason) <= 1000", name="ck_allocation_review_decision_reason"),
+        CheckConstraint("length(proposal_hash)=64 AND proposal_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_decision_proposal_hash"),
+        CheckConstraint("length(intent_hash)=64 AND intent_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_decision_intent_hash"),
+        CheckConstraint("length(decision_hash)=64 AND decision_hash NOT GLOB '*[^0-9a-f]*'", name="ck_allocation_review_decision_hash"),
+        CheckConstraint("length(trim(reviewer_subject_id)) > 0 AND length(reviewer_subject_id) <= 128", name="ck_allocation_review_decision_subject"),
+        CheckConstraint("length(trim(company_id)) > 0 AND length(company_id) <= 32", name="ck_allocation_review_decision_company"),
+        CheckConstraint("length(trim(idempotency_key)) > 0 AND length(idempotency_key) <= 128", name="ck_allocation_review_decision_idempotency"),
+        CheckConstraint(
+            "length(decided_at)=26 AND decided_at GLOB '????-??-?? ??:??:??.??????' "
+            "AND julianday(decided_at) IS NOT NULL",
+            name="ck_allocation_review_decision_timestamp",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[int] = mapped_column(
+        ForeignKey("allocation_review_proposals.id", ondelete="RESTRICT"), nullable=False
+    )
+    proposal_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    intent_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision_type: Mapped[str] = mapped_column(String(10), nullable=False)
+    reviewer_subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    reviewer_membership_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    company_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+    decided_at: Mapped[str] = mapped_column(String(26), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    decision_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class PaymentReconciliationEvent(CompanyBase):
     """Immutable record of a fail-safe legacy payment repair at upgrade."""
 

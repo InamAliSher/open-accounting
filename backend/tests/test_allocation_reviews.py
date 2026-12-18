@@ -4,19 +4,24 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.base import CompanyBase
+from app.db.base import CompanyBase, MasterBase
 from app.db.company import begin_sqlite_immediate
 from app.db.errors import DataRecoveryRequiredError
+from app.db.decision_hash import canonical_decision_hash
+from app.db import master as master_db_module
 from app.db.migrations import run_company_migrations
+from app.db.schema_sync import MIGRATION_INDEX_SIGNATURES, detect_drift, sqlite_index_matches
 from app.models.company import AllocationHistoryBaselineFinalization
+from app.models.master import AuthenticatedSubject, Company, CompanyCapabilityGrant, CompanyMembership
 from app.services.allocation_batches import _MISSING_LOCK_CONTEXT, prepare_allocation_intent
+from app.services import allocation_batches as allocation_batches_service
 from app.services.allocation_history import capture_legacy_allocation_baseline
 from app.services.allocation_reviews import (
     DuplicateProposalIntentError,
@@ -24,9 +29,26 @@ from app.services.allocation_reviews import (
     ProposalIntegrityError,
     AllocationReviewProposalWriteError,
     create_allocation_review_proposal,
+    decide_allocation_review_proposal,
+    read_allocation_review_decision,
+    AllocationReviewDecisionConflictError,
+    AllocationReviewDecisionIntegrityError,
+    AllocationReviewDecisionValidationError,
 )
 from app.services import allocation_reviews as allocation_reviews_service
-from app.services.authorization import AuthorizedCompanyPrincipal, AuthenticatedPrincipal, CompanyContext
+from app.services.authorization import (
+    AuthorizedCompanyPrincipal,
+    AuthenticatedPrincipal,
+    CapabilityRequiredError,
+    CompanyContext,
+    CompanyGenerationMismatchError,
+    InactiveCapabilityGrantError,
+    require_allocation_review_capability,
+)
+from app.services.allocation_reviews import (
+    _coordinate_allocation_review_proposal as coordinate_allocation_review_proposal,
+    _coordinate_read_allocation_review_decision as coordinate_read_allocation_review_decision,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +130,73 @@ def company_db(tmp_path):
         assert baseline.status == "complete"
         session.commit()
     yield engine
+    engine.dispose()
+
+
+def decide_allocation_review_proposal(db, **kwargs):
+    return allocation_reviews_service._record_allocation_review_decision(db, **kwargs)
+
+
+def read_allocation_review_decision(db, **kwargs):
+    return allocation_reviews_service._read_allocation_review_decision(db, **kwargs)
+
+
+@pytest.fixture
+def decision_authority(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'master-authority.db'}",
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 5},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_master_guards(dbapi_connection, _):
+        dbapi_connection.execute("PRAGMA foreign_keys = ON")
+        dbapi_connection.execute("PRAGMA journal_mode = WAL")
+        dbapi_connection.execute("PRAGMA busy_timeout = 5000")
+
+    MasterBase.metadata.create_all(engine)
+    master_db_module._repair_master_authorization_schema(engine)
+    registry_generation_id = "registry-generation-c1"
+    with Session(engine) as session:
+        session.add(Company(id="c1", generation_id=registry_generation_id, name="Synthetic Books"))
+        session.add(AuthenticatedSubject(
+            subject_id="subject-reviewer",
+            authentication_method="internal_adapter",
+            provider_subject="subject-reviewer",
+            active=True,
+            credential_version=1,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            deactivated_at=None,
+        ))
+        session.flush()
+        membership = CompanyMembership(
+            subject_id="subject-reviewer",
+            company_id="c1",
+            company_generation=1,
+            active=True,
+            valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+            valid_until=None,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            deactivated_at=None,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(CompanyCapabilityGrant(
+            membership_id=membership.id,
+            capability="allocation_review_decide",
+            active=True,
+            valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+            valid_until=None,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            revoked_at=None,
+        ))
+        session.commit()
+    yield {
+        "engine": engine,
+        "session_factory": sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True),
+        "registry_generation_id": registry_generation_id,
+    }
     engine.dispose()
 
 
@@ -522,6 +611,593 @@ def _create_committed_proposal(company_db):
         return result
 
 
+def _valid_decision_reviewer(**overrides):
+    values = {
+        "subject_id": "subject-reviewer",
+        "company_id": "c1",
+        "company_generation": 1,
+        "membership_id": 8,
+        "capability": "allocation_review_decide",
+        "authorization_at": datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC),
+    }
+    values.update(overrides)
+    return AuthorizedCompanyPrincipal(**values)
+
+
+def _decision_kwargs(proposal_id, **overrides):
+    values = {
+        "authorized_reviewer": _valid_decision_reviewer(),
+        "company_context": CompanyContext("c1", 1),
+        "proposal_id": proposal_id,
+        "decision_type": "approved",
+        "reason": "Independent review completed.",
+        "idempotency_key": "decision-key-1",
+        "books_locked_through": date(2026, 1, 31),
+    }
+    values.update(overrides)
+    return values
+
+
+def _authenticated_reviewer(subject_id="subject-reviewer"):
+    return AuthenticatedPrincipal(
+        subject_id=subject_id,
+        authentication_method="internal_adapter",
+        authenticated_at=datetime(2026, 2, 3, 4, 0, 0, tzinfo=UTC),
+        credential_version=1,
+    )
+
+
+def _coordinate_decision(company_db, authority, proposal_id, **overrides):
+    values = {
+        "master_session_factory": authority["session_factory"],
+        "company_session_factory": lambda _company_id: Session(company_db),
+        "authenticated_reviewer": _authenticated_reviewer(),
+        "company_context": CompanyContext("c1", 1),
+        "company_registry_generation_id": authority["registry_generation_id"],
+        "proposal_id": proposal_id,
+        "decision_type": "approved",
+        "reason": "Independent review completed.",
+        "idempotency_key": "decision-key-1",
+    }
+    values.update(overrides)
+    return coordinate_allocation_review_proposal(**values)
+
+
+def _revoke_decision_capability(authority):
+    with Session(authority["engine"]) as session:
+        session.execute(
+            text(
+                "UPDATE company_capability_grants SET active=0, revoked_at=:at "
+                "WHERE capability='allocation_review_decide'"
+            ),
+            {"at": "2026-02-03 04:05:07.000000"},
+        )
+        session.commit()
+
+
+def _lock_books_through(authority, locked_through):
+    with Session(authority["engine"]) as session:
+        company = session.get(Company, "c1")
+        company.books_locked_through = locked_through
+        session.commit()
+
+
+def _decision_count(company_db):
+    with Session(company_db) as session:
+        return session.execute(
+            text("SELECT COUNT(*) FROM allocation_review_decisions")
+        ).scalar_one()
+
+
+@pytest.mark.parametrize("revocation_timing", ["after_issuance", "before_creation"])
+def test_coordinator_rejects_revoked_permission_and_persists_nothing(
+    company_db, decision_authority, revocation_timing
+):
+    proposal = _create_committed_proposal(company_db)
+    if revocation_timing == "after_issuance":
+        with Session(decision_authority["engine"]) as master_session:
+            stale_authorization = require_allocation_review_capability(
+                master_session,
+                _authenticated_reviewer(),
+                CompanyContext("c1", 1),
+                "allocation_review_decide",
+                datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC),
+            )
+        _revoke_decision_capability(decision_authority)
+        with pytest.raises(TypeError):
+            allocation_reviews_service.decide_allocation_review_proposal(
+                authorized_reviewer=stale_authorization,
+                company_context=CompanyContext("c1", 1),
+                company_registry_generation_id=decision_authority["registry_generation_id"],
+                proposal_id=proposal.proposal_id,
+                decision_type="approved",
+                reason="Independent review completed.",
+                idempotency_key="decision-key-1",
+            )
+    else:
+        _revoke_decision_capability(decision_authority)
+
+    with pytest.raises((CapabilityRequiredError, InactiveCapabilityGrantError)):
+        _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    assert _decision_count(company_db) == 0
+
+
+def test_public_decision_api_does_not_accept_caller_selected_databases():
+    with pytest.raises(TypeError):
+        allocation_reviews_service.decide_allocation_review_proposal(
+            master_session_factory=lambda: None,
+            company_session_factory=lambda _company_id: None,
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id="registry-generation-c1",
+            proposal_id=1,
+            decision_type="approved",
+            reason="Independent review completed.",
+            idempotency_key="decision-key-1",
+        )
+
+
+@pytest.mark.parametrize("generation_source", ["authorization", "registry"])
+def test_coordinator_rejects_wrong_company_generation(
+    company_db, decision_authority, generation_source
+):
+    proposal = _create_committed_proposal(company_db)
+    changes = (
+        {"company_context": CompanyContext("c1", 2)}
+        if generation_source == "authorization"
+        else {"company_registry_generation_id": "stale-registry-generation"}
+    )
+    with pytest.raises(CompanyGenerationMismatchError if generation_source == "authorization" else AllocationReviewDecisionValidationError):
+        _coordinate_decision(
+            company_db, decision_authority, proposal.proposal_id, **changes
+        )
+    assert _decision_count(company_db) == 0
+
+
+def test_coordinator_rejects_period_locked_after_prior_snapshot(
+    company_db, decision_authority
+):
+    proposal = _create_committed_proposal(company_db)
+    with Session(decision_authority["engine"]) as master_session:
+        assert master_session.get(Company, "c1").books_locked_through is None
+    _lock_books_through(decision_authority, date(2026, 2, 1))
+    with pytest.raises(AllocationReviewDecisionValidationError, match="locked"):
+        _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    assert _decision_count(company_db) == 0
+
+
+def test_concurrent_permission_revocation_waits_until_decision_commit(
+    company_db, decision_authority, monkeypatch
+):
+    proposal = _create_committed_proposal(company_db)
+    preparation_entered = Event()
+    continue_preparation = Event()
+    revocation_attempted = Event()
+    revocation_finished = Event()
+    original_writer = allocation_reviews_service._record_allocation_review_decision
+
+    def pause_during_preparation(*args, **kwargs):
+        preparation_entered.set()
+        assert continue_preparation.wait(5)
+        return original_writer(*args, **kwargs)
+
+    monkeypatch.setattr(
+        allocation_reviews_service,
+        "_record_allocation_review_decision",
+        pause_during_preparation,
+    )
+
+    def revoke():
+        revocation_attempted.set()
+        try:
+            _revoke_decision_capability(decision_authority)
+        finally:
+            revocation_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decision_future = pool.submit(
+            _coordinate_decision, company_db, decision_authority, proposal.proposal_id
+        )
+        assert preparation_entered.wait(5)
+        revoke_future = pool.submit(revoke)
+        assert revocation_attempted.wait(5)
+        assert not revocation_finished.wait(0.1)
+        continue_preparation.set()
+        result = decision_future.result(timeout=10)
+        revoke_future.result(timeout=10)
+    assert result.decision_type == "approved"
+    assert revocation_finished.is_set()
+    assert _decision_count(company_db) == 1
+
+
+def test_permission_revocation_immediately_before_company_commit_waits(
+    company_db, decision_authority
+):
+    proposal = _create_committed_proposal(company_db)
+    before_commit = Event()
+    continue_commit = Event()
+    revocation_attempted = Event()
+    revocation_finished = Event()
+
+    class PausingCommitSession(Session):
+        def commit(self):
+            before_commit.set()
+            assert continue_commit.wait(5)
+            return super().commit()
+
+    def company_factory(_company_id):
+        return PausingCommitSession(bind=company_db)
+
+    def decide():
+        return coordinate_allocation_review_proposal(
+            master_session_factory=decision_authority["session_factory"],
+            company_session_factory=company_factory,
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id=decision_authority["registry_generation_id"],
+            proposal_id=proposal.proposal_id,
+            decision_type="approved",
+            reason="Independent review completed.",
+            idempotency_key="decision-key-1",
+        )
+
+    def revoke():
+        revocation_attempted.set()
+        try:
+            _revoke_decision_capability(decision_authority)
+        finally:
+            revocation_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decision_future = pool.submit(decide)
+        assert before_commit.wait(5)
+        revoke_future = pool.submit(revoke)
+        assert revocation_attempted.wait(5)
+        assert not revocation_finished.wait(0.1)
+        continue_commit.set()
+        result = decision_future.result(timeout=10)
+        revoke_future.result(timeout=10)
+    assert result.decision_id > 0
+    assert _decision_count(company_db) == 1
+
+
+def test_concurrent_period_lock_waits_until_decision_commit(
+    company_db, decision_authority, monkeypatch
+):
+    proposal = _create_committed_proposal(company_db)
+    preparation_entered = Event()
+    continue_preparation = Event()
+    lock_attempted = Event()
+    lock_finished = Event()
+    original_writer = allocation_reviews_service._record_allocation_review_decision
+
+    def pause_during_preparation(*args, **kwargs):
+        preparation_entered.set()
+        assert continue_preparation.wait(5)
+        return original_writer(*args, **kwargs)
+
+    monkeypatch.setattr(
+        allocation_reviews_service,
+        "_record_allocation_review_decision",
+        pause_during_preparation,
+    )
+
+    def lock_period():
+        lock_attempted.set()
+        try:
+            _lock_books_through(decision_authority, date(2026, 2, 1))
+        finally:
+            lock_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decision_future = pool.submit(
+            _coordinate_decision, company_db, decision_authority, proposal.proposal_id
+        )
+        assert preparation_entered.wait(5)
+        lock_future = pool.submit(lock_period)
+        assert lock_attempted.wait(5)
+        assert not lock_finished.wait(0.1)
+        continue_preparation.set()
+        result = decision_future.result(timeout=10)
+        lock_future.result(timeout=10)
+    assert result.decision_id > 0
+    assert lock_finished.is_set()
+    assert _decision_count(company_db) == 1
+
+
+def test_coordinator_fails_closed_on_session_factory_failure(
+    company_db, decision_authority
+):
+    proposal = _create_committed_proposal(company_db)
+
+    def unavailable_company(_company_id):
+        raise RuntimeError("synthetic company connection failure")
+
+    with pytest.raises(RuntimeError, match="company connection failure"):
+        coordinate_allocation_review_proposal(
+            master_session_factory=decision_authority["session_factory"],
+            company_session_factory=unavailable_company,
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id=decision_authority["registry_generation_id"],
+            proposal_id=proposal.proposal_id,
+            decision_type="approved",
+            reason="Independent review completed.",
+            idempotency_key="decision-key-1",
+        )
+    assert _decision_count(company_db) == 0
+
+
+def test_coordinator_fails_closed_on_master_connection_failure(
+    company_db, decision_authority
+):
+    proposal = _create_committed_proposal(company_db)
+    broken_engine = create_engine("sqlite://", future=True)
+
+    @event.listens_for(broken_engine, "connect")
+    def _fail_connect(_connection, _record):
+        raise RuntimeError("synthetic master connection failure")
+
+    with pytest.raises(Exception):
+        coordinate_allocation_review_proposal(
+            master_session_factory=lambda: Session(broken_engine),
+            company_session_factory=lambda _company_id: Session(company_db),
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id=decision_authority["registry_generation_id"],
+            proposal_id=proposal.proposal_id,
+            decision_type="approved",
+            reason="Independent review completed.",
+            idempotency_key="decision-key-1",
+        )
+    broken_engine.dispose()
+    assert _decision_count(company_db) == 0
+
+
+def test_coordinator_rolls_back_company_commit_failure(company_db, decision_authority):
+    proposal = _create_committed_proposal(company_db)
+
+    class FailingCommitSession(Session):
+        def commit(self):
+            raise RuntimeError("synthetic company commit failure")
+
+    with pytest.raises(RuntimeError, match="company commit failure"):
+        coordinate_allocation_review_proposal(
+            master_session_factory=decision_authority["session_factory"],
+            company_session_factory=lambda _company_id: FailingCommitSession(bind=company_db),
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id=decision_authority["registry_generation_id"],
+            proposal_id=proposal.proposal_id,
+            decision_type="approved",
+            reason="Independent review completed.",
+            idempotency_key="decision-key-1",
+        )
+    assert _decision_count(company_db) == 0
+
+
+@pytest.mark.parametrize("coordinator_kind", ["write", "read"])
+@pytest.mark.parametrize("failing_cleanup", ["rollback", "close"])
+def test_company_cleanup_failure_does_not_skip_master_cleanup(
+    company_db,
+    decision_authority,
+    monkeypatch,
+    coordinator_kind,
+    failing_cleanup,
+):
+    proposal = _create_committed_proposal(company_db)
+    events = []
+
+    class TrackingMasterSession(Session):
+        def rollback(self):
+            events.append("master.rollback")
+            return super().rollback()
+
+        def close(self):
+            events.append("master.close")
+            return super().close()
+
+    class FaultyCompanySession(Session):
+        def rollback(self):
+            events.append("company.rollback")
+            result = super().rollback()
+            if failing_cleanup == "rollback":
+                raise RuntimeError("synthetic company rollback cleanup failure")
+            return result
+
+        def close(self):
+            events.append("company.close")
+            result = super().close()
+            if failing_cleanup == "close":
+                raise RuntimeError("synthetic company close cleanup failure")
+            return result
+
+    def master_factory():
+        return TrackingMasterSession(bind=decision_authority["engine"])
+
+    def company_factory(_company_id):
+        return FaultyCompanySession(bind=company_db)
+
+    if coordinator_kind == "write":
+        monkeypatch.setattr(
+            allocation_reviews_service,
+            "_record_allocation_review_decision",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("synthetic primary decision failure")
+            ),
+        )
+    else:
+        monkeypatch.setattr(
+            allocation_reviews_service,
+            "_read_allocation_review_decision",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("synthetic primary decision failure")
+            ),
+        )
+
+    with Session(company_db) as snapshot_session:
+        before_financial = _financial_state(snapshot_session)
+    with pytest.raises(RuntimeError, match="primary decision failure") as raised:
+        if coordinator_kind == "write":
+            _coordinate_decision(
+                company_db,
+                {
+                    **decision_authority,
+                    "session_factory": master_factory,
+                },
+                proposal.proposal_id,
+                company_session_factory=company_factory,
+            )
+        else:
+            coordinate_read_allocation_review_decision(
+                master_session_factory=master_factory,
+                company_session_factory=company_factory,
+                authenticated_reviewer=_authenticated_reviewer(),
+                company_context=CompanyContext("c1", 1),
+                company_registry_generation_id=decision_authority["registry_generation_id"],
+                decision_id=1,
+            )
+
+    assert events.count("company.rollback") >= 1
+    assert events.count("company.close") == 1
+    assert events.count("master.rollback") >= 1
+    assert events.count("master.close") == 1
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(f"company {failing_cleanup}" in note for note in notes)
+    assert _decision_count(company_db) == 0
+    with Session(company_db) as session:
+        assert _financial_state(session) == before_financial
+
+
+def test_coordinator_exact_replay_and_currently_authorized_read(company_db, decision_authority):
+    proposal = _create_committed_proposal(company_db)
+    first = _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    replay = _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    assert replay.replayed is True
+    assert replay.decision_id == first.decision_id
+    assert replay.decided_at == first.decided_at
+    assert replay.decision_hash == first.decision_hash
+    read = coordinate_read_allocation_review_decision(
+        master_session_factory=decision_authority["session_factory"],
+        company_session_factory=lambda _company_id: Session(company_db),
+        authenticated_reviewer=_authenticated_reviewer(),
+        company_context=CompanyContext("c1", 1),
+        company_registry_generation_id=decision_authority["registry_generation_id"],
+        decision_id=first.decision_id,
+    )
+    assert read.decision_id == first.decision_id
+
+
+@pytest.mark.parametrize("changed_field", ["reviewer", "reason"])
+def test_coordinator_replay_conflicts_on_changed_reviewer_or_reason(
+    company_db, decision_authority, changed_field
+):
+    proposal = _create_committed_proposal(company_db)
+    first = _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    if changed_field == "reviewer":
+        with Session(decision_authority["engine"]) as session:
+            session.add(AuthenticatedSubject(
+                subject_id="subject-reviewer-2",
+                authentication_method="internal_adapter",
+                provider_subject="subject-reviewer-2",
+                active=True,
+                credential_version=1,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                deactivated_at=None,
+            ))
+            session.flush()
+            membership = CompanyMembership(
+                subject_id="subject-reviewer-2",
+                company_id="c1",
+                company_generation=1,
+                active=True,
+                valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+                valid_until=None,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                deactivated_at=None,
+            )
+            session.add(membership)
+            session.flush()
+            session.add(CompanyCapabilityGrant(
+                membership_id=membership.id,
+                capability="allocation_review_decide",
+                active=True,
+                valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+                valid_until=None,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                revoked_at=None,
+            ))
+            session.commit()
+        overrides = {"authenticated_reviewer": _authenticated_reviewer("subject-reviewer-2")}
+    else:
+        overrides = {"reason": "A different decision reason."}
+    with pytest.raises(AllocationReviewDecisionConflictError):
+        _coordinate_decision(
+            company_db, decision_authority, proposal.proposal_id, **overrides
+        )
+    assert _decision_count(company_db) == 1
+    assert first.decision_id > 0
+
+
+def test_coordinator_requires_current_authorization_for_decision_read(
+    company_db, decision_authority
+):
+    proposal = _create_committed_proposal(company_db)
+    result = _coordinate_decision(company_db, decision_authority, proposal.proposal_id)
+    _revoke_decision_capability(decision_authority)
+    with pytest.raises((CapabilityRequiredError, InactiveCapabilityGrantError)):
+        coordinate_read_allocation_review_decision(
+            master_session_factory=decision_authority["session_factory"],
+            company_session_factory=lambda _company_id: Session(company_db),
+            authenticated_reviewer=_authenticated_reviewer(),
+            company_context=CompanyContext("c1", 1),
+            company_registry_generation_id=decision_authority["registry_generation_id"],
+            decision_id=result.decision_id,
+        )
+
+
+@pytest.mark.parametrize("decision_type", ["approved", "rejected"])
+def test_valid_approval_and_rejection_are_immutable_audits(company_db, decision_type):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        begin_sqlite_immediate(session)
+        before = _financial_state(session)
+        result = decide_allocation_review_proposal(
+            session,
+            **_decision_kwargs(proposal.proposal_id, decision_type=decision_type),
+        )
+        assert result.decision_id > 0
+        assert result.proposal_id == proposal.proposal_id
+        assert result.decision_type == decision_type
+        assert result.replayed is False
+        session.commit()
+
+    with Session(company_db) as session:
+        stored = read_allocation_review_decision(
+            session,
+            decision_id=result.decision_id,
+            company_context=CompanyContext("c1", 1),
+        )
+        assert stored == result
+        assert canonical_decision_hash({
+            "proposal_id": stored.proposal_id,
+            "proposal_hash": stored.proposal_hash,
+            "intent_hash": stored.intent_hash,
+            "decision_type": stored.decision_type,
+            "reviewer_subject_id": stored.reviewer_subject_id,
+            "reviewer_membership_id": stored.reviewer_membership_id,
+            "company_id": stored.company_id,
+            "company_generation": stored.company_generation,
+            "reason": stored.reason,
+            "decided_at": stored.decided_at,
+            "idempotency_key": stored.idempotency_key,
+        }) == stored.decision_hash
+        assert session.execute(
+            text("SELECT COUNT(*) FROM allocation_review_decisions")
+        ).scalar_one() == 1
+        assert _financial_state(session) == before
+
+
 @pytest.mark.parametrize(
     ("table", "field", "value"),
     [
@@ -818,7 +1494,474 @@ def test_finalized_proposal_rejects_new_lines_and_components(company_db):
                 ),
                 {"line_id": line_id},
             )
+            session.rollback()
+
+
+def _create_committed_decision(company_db, proposal_id=None, **overrides):
+    proposal_id = proposal_id or _create_committed_proposal(company_db).proposal_id
+    with Session(company_db) as session:
+        result = decide_allocation_review_proposal(
+            session,
+            **_decision_kwargs(proposal_id, **overrides),
+        )
+        session.commit()
+        return result
+
+
+@pytest.mark.parametrize("reviewer", [None, object(), "subject-reviewer"])
+def test_decision_rejects_missing_or_lookalike_reviewer(company_db, reviewer):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(proposal.proposal_id, authorized_reviewer=reviewer),
+            )
+
+
+def test_decision_rejects_authorized_principal_subclass(company_db):
+    class DerivedPrincipal(AuthorizedCompanyPrincipal):
+        pass
+
+    reviewer = _valid_decision_reviewer()
+    derived = DerivedPrincipal(
+        subject_id=reviewer.subject_id,
+        company_id=reviewer.company_id,
+        company_generation=reviewer.company_generation,
+        membership_id=reviewer.membership_id,
+        capability=reviewer.capability,
+        authorization_at=reviewer.authorization_at,
+    )
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="AuthorizedCompanyPrincipal"):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(proposal.proposal_id, authorized_reviewer=derived),
+            )
+
+
+@pytest.mark.parametrize(
+    ("reviewer_changes", "context", "message"),
+    [
+        ({"capability": "allocation_review_propose"}, CompanyContext("c1", 1), "capability"),
+        ({"company_id": "other"}, CompanyContext("c1", 1), "company scope"),
+        ({"company_generation": 2}, CompanyContext("c1", 1), "company scope"),
+        ({"membership_id": 0}, CompanyContext("c1", 1), "membership"),
+        ({"subject_id": "bad subject"}, CompanyContext("c1", 1), "subject ID"),
+        ({}, CompanyContext("c1", 2), "company scope"),
+    ],
+)
+def test_decision_rejects_invalid_authority_scope(company_db, reviewer_changes, context, message):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match=message):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(
+                    proposal.proposal_id,
+                    authorized_reviewer=_valid_decision_reviewer(**reviewer_changes),
+                    company_context=context,
+                ),
+            )
+
+
+def test_decision_rejects_self_review_by_subject_even_with_different_membership(company_db):
+    proposal = _create_committed_proposal(company_db)
+    reviewer = _valid_decision_reviewer(subject_id="subject-123", membership_id=999)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="own allocation"):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(proposal.proposal_id, authorized_reviewer=reviewer),
+            )
+
+
+def test_decision_requires_explicit_lock_snapshot(company_db):
+    proposal = _create_committed_proposal(company_db)
+    values = _decision_kwargs(proposal.proposal_id)
+    del values["books_locked_through"]
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="fresh books_locked_through"):
+            decide_allocation_review_proposal(session, **values)
+
+
+def test_decision_rejects_expired_proposal(company_db, monkeypatch):
+    proposal = _create_committed_proposal(company_db)
+    monkeypatch.setattr(
+        allocation_reviews_service,
+        "_utc_now",
+        lambda: datetime(2026, 2, 4, 4, 5, 6, tzinfo=UTC),
+    )
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="expired"):
+            decide_allocation_review_proposal(session, **_decision_kwargs(proposal.proposal_id))
+
+
+def test_decision_rejects_stale_transaction_version(company_db, monkeypatch):
+    proposal = _create_committed_proposal(company_db)
+
+    def stale(*_args, **_kwargs):
+        raise allocation_batches_service.StaleVersionError("stale synthetic version")
+
+    monkeypatch.setattr(allocation_batches_service, "_validate_priors", stale)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="stale"):
+            decide_allocation_review_proposal(session, **_decision_kwargs(proposal.proposal_id))
+
+
+def test_decision_rejects_locked_period(company_db):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="locked"):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(proposal.proposal_id, books_locked_through=date(2026, 2, 1)),
+            )
+
+
+def test_decision_rejects_changed_bank_cash_snapshot(company_db):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        session.execute(text("UPDATE bank_transactions SET amount='13.00' WHERE id=10"))
+        session.commit()
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError, match="financial state"):
+            decide_allocation_review_proposal(session, **_decision_kwargs(proposal.proposal_id))
+
+
+def test_decision_rejects_changed_authoritative_allocation_state(company_db, monkeypatch):
+    proposal = _create_committed_proposal(company_db)
+    from dataclasses import replace
+
+    prepare = allocation_reviews_service.prepare_allocation_intent
+
+    def changed_authoritative_state(**kwargs):
+        prepared = prepare(**kwargs)
+        return replace(prepared, before_vector=())
+
+    monkeypatch.setattr(
+        allocation_reviews_service,
+        "prepare_allocation_intent",
+        changed_authoritative_state,
+    )
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionValidationError):
+            decide_allocation_review_proposal(session, **_decision_kwargs(proposal.proposal_id))
+
+
+def test_decision_rejects_corrupted_sealed_proposal(company_db):
+    proposal = _create_committed_proposal(company_db)
+    with company_db.begin() as conn:
+        conn.execute(text('DROP TRIGGER "trg_allocation_review_proposals_no_update"'))
+        conn.execute(
+            text("UPDATE allocation_review_proposals SET proposal_hash=:hash WHERE id=:id"),
+            {"hash": "0" * 64, "id": proposal.proposal_id},
+        )
+    with Session(company_db) as session:
+        with pytest.raises(ProposalIntegrityError):
+            decide_allocation_review_proposal(session, **_decision_kwargs(proposal.proposal_id))
+
+
+def test_decision_exact_replay_preserves_identity_and_never_reads_clock(company_db, monkeypatch):
+    proposal = _create_committed_proposal(company_db)
+    first = _create_committed_decision(company_db, proposal.proposal_id)
+    monkeypatch.setattr(
+        allocation_reviews_service,
+        "_utc_now",
+        lambda: (_ for _ in ()).throw(AssertionError("replay must not read the clock")),
+    )
+    with Session(company_db) as session:
+        replay = decide_allocation_review_proposal(
+            session, **_decision_kwargs(proposal.proposal_id)
+        )
+    assert replay.replayed is True
+    assert replay.decision_id == first.decision_id
+    assert replay.decided_at == first.decided_at
+    assert replay.decision_hash == first.decision_hash
+    assert replay.reviewer_subject_id == first.reviewer_subject_id
+    assert replay.reviewer_membership_id == first.reviewer_membership_id
+
+
+@pytest.mark.parametrize("later_state", ["expired", "stale"])
+def test_exact_replay_is_allowed_after_expiry_or_staleness(company_db, monkeypatch, later_state):
+    proposal = _create_committed_proposal(company_db)
+    first = _create_committed_decision(company_db, proposal.proposal_id)
+    if later_state == "expired":
+        monkeypatch.setattr(
+            allocation_reviews_service,
+            "_utc_now",
+            lambda: datetime(2026, 2, 4, 4, 5, 6, tzinfo=UTC),
+        )
+    else:
+        monkeypatch.setattr(
+            allocation_batches_service,
+            "_validate_priors",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                allocation_batches_service.StaleVersionError("proposal became stale")
+            ),
+        )
+    with Session(company_db) as session:
+        replay = decide_allocation_review_proposal(
+            session, **_decision_kwargs(proposal.proposal_id)
+        )
+    assert replay.replayed is True
+    assert replay.decision_id == first.decision_id
+    assert replay.decided_at == first.decided_at
+    assert replay.decision_hash == first.decision_hash
+
+
+def test_decision_conflicting_replay_and_second_key_conflict(company_db):
+    proposal = _create_committed_proposal(company_db)
+    _create_committed_decision(company_db, proposal.proposal_id)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionConflictError):
+            decide_allocation_review_proposal(
+                session,
+                **_decision_kwargs(
+                    proposal.proposal_id,
+                    decision_type="rejected",
+                    idempotency_key="decision-key-2",
+                ),
+            )
+
+
+def test_decision_rejects_reused_key_for_another_proposal(company_db):
+    first = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        begin_sqlite_immediate(session)
+        second = create_allocation_review_proposal(
+            session,
+            **_create_kwargs(
+                _valid_propose_principal(),
+                reason="A separate sealed allocation intent.",
+                idempotency_key="proposal-key-2",
+            ),
+        )
+        session.commit()
+    _create_committed_decision(company_db, first.proposal_id)
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionConflictError):
+            decide_allocation_review_proposal(
+                session, **_decision_kwargs(second.proposal_id)
+            )
+
+
+def test_decision_caller_rollback_removes_only_the_uncommitted_decision(company_db):
+    proposal = _create_committed_proposal(company_db)
+    with Session(company_db) as session:
+        before = _financial_state(session)
         session.rollback()
+    with Session(company_db) as session:
+        result = decide_allocation_review_proposal(
+            session, **_decision_kwargs(proposal.proposal_id)
+        )
+        session.rollback()
+        assert result.decision_id > 0
+    with Session(company_db) as session:
+        assert session.execute(text("SELECT COUNT(*) FROM allocation_review_decisions")).scalar_one() == 0
+        assert _financial_state(session) == before
+
+
+def test_corrupted_decision_hash_is_rejected_on_read_and_replay(company_db):
+    proposal = _create_committed_proposal(company_db)
+    result = _create_committed_decision(company_db, proposal.proposal_id)
+    with company_db.begin() as conn:
+        conn.execute(text('DROP TRIGGER "trg_allocation_review_decisions_no_update"'))
+        conn.execute(
+            text("UPDATE allocation_review_decisions SET decision_hash=:hash WHERE id=:id"),
+            {"hash": "0" * 64, "id": result.decision_id},
+        )
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionIntegrityError):
+            read_allocation_review_decision(
+                session,
+                decision_id=result.decision_id,
+                company_context=CompanyContext("c1", 1),
+            )
+    with Session(company_db) as session:
+        with pytest.raises(AllocationReviewDecisionIntegrityError):
+            decide_allocation_review_proposal(
+                session, **_decision_kwargs(proposal.proposal_id)
+            )
+
+
+@pytest.mark.parametrize("operation", ["UPDATE", "DELETE", "REPLACE"])
+def test_decision_rows_reject_update_delete_and_insert_or_replace(company_db, operation):
+    proposal = _create_committed_proposal(company_db)
+    result = _create_committed_decision(company_db, proposal.proposal_id)
+    with Session(company_db) as session:
+        row = dict(session.execute(
+            text("SELECT * FROM allocation_review_decisions WHERE id=:id"),
+            {"id": result.decision_id},
+        ).mappings().one())
+    if operation == "UPDATE":
+        statement = text("UPDATE allocation_review_decisions SET reason='rewritten' WHERE id=:id")
+        params = {"id": result.decision_id}
+    elif operation == "DELETE":
+        statement = text("DELETE FROM allocation_review_decisions WHERE id=:id")
+        params = {"id": result.decision_id}
+    else:
+        columns = ", ".join(f'"{column}"' for column in row)
+        binds = ", ".join(f":{column}" for column in row)
+        statement = text(
+            f"INSERT OR REPLACE INTO allocation_review_decisions ({columns}) VALUES ({binds})"
+        )
+        params = row
+    with Session(company_db) as session:
+        with pytest.raises(IntegrityError, match="append-only"):
+            session.execute(statement, params)
+        session.rollback()
+
+
+def test_concurrent_identical_decisions_replay_one_record(company_db):
+    proposal = _create_committed_proposal(company_db)
+    barrier = Barrier(2)
+
+    def decide():
+        with Session(company_db) as session:
+            barrier.wait(timeout=5)
+            result = decide_allocation_review_proposal(
+                session, **_decision_kwargs(proposal.proposal_id)
+            )
+            session.commit()
+            return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: decide(), range(2)))
+    assert sorted(result.replayed for result in results) == [False, True]
+    assert results[0].decision_id == results[1].decision_id
+    assert results[0].decision_hash == results[1].decision_hash
+    with Session(company_db) as session:
+        assert session.execute(text("SELECT COUNT(*) FROM allocation_review_decisions")).scalar_one() == 1
+
+
+def test_concurrent_conflicting_decisions_serialize_to_one_terminal_choice(company_db):
+    proposal = _create_committed_proposal(company_db)
+    barrier = Barrier(2)
+
+    def decide(decision_type):
+        with Session(company_db) as session:
+            barrier.wait(timeout=5)
+            try:
+                result = decide_allocation_review_proposal(
+                    session,
+                    **_decision_kwargs(
+                        proposal.proposal_id,
+                        decision_type=decision_type,
+                        idempotency_key=f"decision-{decision_type}",
+                    ),
+                )
+                session.commit()
+                return result.decision_type
+            except AllocationReviewDecisionConflictError:
+                session.rollback()
+                return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(decide, ("approved", "rejected")))
+    assert sum(value == "conflict" for value in outcomes) == 1
+    assert sum(value in {"approved", "rejected"} for value in outcomes) == 1
+    with Session(company_db) as session:
+        assert session.execute(text("SELECT COUNT(*) FROM allocation_review_decisions")).scalar_one() == 1
+
+
+def test_decision_migration_install_rerun_index_trigger_repair_and_drift(company_db):
+    with company_db.connect() as conn:
+        assert conn.execute(text(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='allocation_review_decisions'"
+        )).scalar_one() == 1
+    assert "schema:allocation_review_decisions" not in run_company_migrations(company_db)
+
+    with company_db.begin() as conn:
+        conn.execute(text('DROP INDEX "uq_allocation_review_decision_idempotency"'))
+        conn.execute(text(
+            "CREATE INDEX uq_allocation_review_decision_idempotency "
+            "ON allocation_review_decisions (company_id)"
+        ))
+        conn.execute(text('DROP TRIGGER "trg_allocation_review_decisions_no_delete"'))
+        conn.execute(text(
+            "CREATE TRIGGER trg_allocation_review_decisions_no_delete "
+            "BEFORE DELETE ON allocation_review_decisions BEGIN SELECT 1; END"
+        ))
+    repaired = run_company_migrations(company_db)
+    assert "schema:allocation_review_decisions" in repaired
+    with company_db.connect() as conn:
+        assert sqlite_index_matches(
+            conn,
+            "allocation_review_decisions",
+            next(
+                signature
+                for signature in MIGRATION_INDEX_SIGNATURES["allocation_review_decisions"]
+                if signature.name == "uq_allocation_review_decision_idempotency"
+            ),
+        )
+        trigger_sql = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='trg_allocation_review_decisions_no_delete'"
+        )).scalar_one()
+        assert "append-only" in trigger_sql
+    assert detect_drift(company_db, CompanyBase, scope="decision-schema").is_clean
+
+
+def test_decision_migration_installs_missing_table_and_rejects_populated_incompatible_table(company_db):
+    with company_db.begin() as conn:
+        conn.execute(text('DROP TABLE "allocation_review_decisions"'))
+    first = run_company_migrations(company_db)
+    second = run_company_migrations(company_db)
+    assert "schema:allocation_review_decisions" in first
+    assert "schema:allocation_review_decisions" not in second
+
+    with company_db.begin() as conn:
+        conn.execute(text('DROP TABLE "allocation_review_decisions"'))
+        conn.execute(text(
+            "CREATE TABLE allocation_review_decisions ("
+            "id INTEGER PRIMARY KEY, proposal_id INTEGER, proposal_hash TEXT, intent_hash TEXT, "
+            "decision_type TEXT, reviewer_subject_id TEXT, reviewer_membership_id INTEGER, "
+            "company_id TEXT, company_generation INTEGER, reason TEXT, decided_at TEXT, "
+            "idempotency_key TEXT, decision_hash TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO allocation_review_decisions VALUES "
+            "(1, 1, 'a', 'b', 'approved', 'reviewer', 8, 'c1', 1, 'reason', "
+            "'2026-02-03 04:05:06.000000', 'key', 'c')"
+        ))
+    with pytest.raises(DataRecoveryRequiredError, match="incompatible populated allocation-review decision table"):
+        run_company_migrations(company_db)
+
+
+def test_decision_hash_udf_is_registered_on_runtime_migration_and_reopened_connections(company_db):
+    values = {
+        "proposal_id": 1,
+        "proposal_hash": "a" * 64,
+        "intent_hash": "b" * 64,
+        "decision_type": "approved",
+        "reviewer_subject_id": "subject-reviewer",
+        "reviewer_membership_id": 8,
+        "company_id": "c1",
+        "company_generation": 1,
+        "reason": "Synthetic hash registration check.",
+        "decided_at": "2026-02-03 04:05:06.000000",
+        "idempotency_key": "decision-key-1",
+    }
+    expected = canonical_decision_hash(values)
+    args = ", ".join(f":{key}" for key in values)
+    with company_db.connect() as conn:
+        assert conn.execute(
+            text(f"SELECT allocation_review_decision_hash({args})"), values
+        ).scalar_one() == expected
+
+    database_url = company_db.url
+    company_db.dispose()
+    reopened = create_engine(database_url, future=True)
+    try:
+        run_company_migrations(reopened)
+        with reopened.connect() as conn:
+            assert conn.execute(
+                text(f"SELECT allocation_review_decision_hash({args})"), values
+            ).scalar_one() == expected
+    finally:
+        reopened.dispose()
 
 
 @pytest.mark.parametrize(
