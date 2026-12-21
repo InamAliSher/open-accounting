@@ -18,9 +18,11 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     TypeDecorator,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
@@ -34,6 +36,14 @@ def validate_credential_version(value: Any) -> int | None:
         raise TypeError("credential_version must be an integer or None")
     if value < 0:
         raise ValueError("credential_version must be nonnegative")
+    return value
+
+
+def validate_company_generation(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("company_generation must be an integer")
+    if value < 1:
+        raise ValueError("company_generation must be positive")
     return value
 
 
@@ -62,6 +72,7 @@ class Company(MasterBase):
     generation_id: Mapped[str] = mapped_column(
         String(36), default=lambda: str(uuid4()), nullable=False, unique=True, index=True
     )
+    company_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     legal_name: Mapped[str | None] = mapped_column(String(200))
     abn: Mapped[str | None] = mapped_column(String(20))  # Australian Business Number
@@ -115,6 +126,10 @@ class Company(MasterBase):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+    @validates("company_generation")
+    def _validate_company_generation(self, key: str, value: Any) -> int:
+        return validate_company_generation(value)
 
 
 class AuthenticatedSubject(MasterBase):
@@ -177,10 +192,10 @@ class AuthenticatedSubject(MasterBase):
 
 
 class CompanyMembership(MasterBase):
-    """One immutable subject/company/generation relationship.
+    """One immutable subject/company/integer-and-UUID incarnation relationship.
 
-    Deactivation is permanent for this row. Regranting a revoked relationship
-    requires a separately designed lifecycle model and is out of scope.
+    Deactivation is permanent for this row. Explicit reauthorization appends a
+    fresh membership and grant set while preserving this row for audit.
     """
 
     __tablename__ = "company_memberships"
@@ -190,8 +205,12 @@ class CompanyMembership(MasterBase):
             name="ck_company_memberships_company_id_nonblank",
         ),
         CheckConstraint(
-            "company_generation >= 0",
-            name="ck_company_memberships_generation_nonnegative",
+            "typeof(company_generation) = 'integer' AND company_generation >= 1",
+            name="ck_company_memberships_generation_positive_integer",
+        ),
+        CheckConstraint(
+            "company_generation_id IS NULL OR length(company_generation_id) = 36",
+            name="ck_company_memberships_registry_uuid_length",
         ),
         CheckConstraint(
             "valid_from IS NOT NULL",
@@ -205,11 +224,13 @@ class CompanyMembership(MasterBase):
             "active IN (0, 1) AND ((active = 1 AND deactivated_at IS NULL) OR (active = 0 AND deactivated_at IS NOT NULL))",
             name="ck_company_memberships_lifecycle_state",
         ),
-        UniqueConstraint(
+        Index(
+            "uq_company_membership_identity",
             "subject_id",
             "company_id",
             "company_generation",
-            name="uq_company_membership_identity",
+            unique=True,
+            sqlite_where=text("active = 1"),
         ),
         Index(
             "ix_company_memberships_subject_company_generation",
@@ -229,6 +250,7 @@ class CompanyMembership(MasterBase):
     )
     company_id: Mapped[str] = mapped_column(String(32), nullable=False)
     company_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    company_generation_id: Mapped[str | None] = mapped_column(String(36))
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     valid_from: Mapped[datetime] = mapped_column(UTCDateTime(timezone=True), nullable=False)
     valid_until: Mapped[datetime | None] = mapped_column(UTCDateTime(timezone=True))
@@ -239,6 +261,10 @@ class CompanyMembership(MasterBase):
         nullable=False,
     )
     deactivated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(timezone=True))
+
+    @validates("company_generation")
+    def _validate_membership_generation(self, key: str, value: Any) -> int:
+        return validate_company_generation(value)
 
 
 class CompanyCapabilityGrant(MasterBase):
@@ -297,3 +323,53 @@ class CompanyCapabilityGrant(MasterBase):
         nullable=False,
     )
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(timezone=True))
+
+
+class CompanyIncarnation(MasterBase):
+    """Retained generation history, including deleted company incarnations."""
+
+    __tablename__ = "company_incarnations"
+    __table_args__ = (
+        CheckConstraint("company_generation >= 1", name="ck_company_incarnations_generation_positive"),
+        CheckConstraint("length(registry_uuid) = 36", name="ck_company_incarnations_uuid_length"),
+        UniqueConstraint("company_id", "company_generation", name="uq_company_incarnation_generation"),
+    )
+
+    registry_uuid: Mapped[str] = mapped_column(String(36), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    company_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        server_default=func.now(),
+        nullable=False,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(timezone=True))
+
+
+class TrustedReauthorizationAuditEvent(MasterBase):
+    """Immutable evidence for explicit creation of a membership and grants."""
+
+    __tablename__ = "trusted_reauthorization_audit_events"
+    __table_args__ = (
+        CheckConstraint("company_generation >= 1", name="ck_reauthorization_audit_generation_positive"),
+        CheckConstraint("length(trim(reason)) > 0", name="ck_reauthorization_audit_reason_nonblank"),
+        CheckConstraint("length(registry_uuid) = 36", name="ck_reauthorization_audit_uuid_length"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    actor_subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    company_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    registry_uuid: Mapped[str] = mapped_column(String(36), nullable=False)
+    capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    reason_code: Mapped[str] = mapped_column("reason", String(1000), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        server_default=func.now(),
+        nullable=False,
+    )
+    memberships_revoked: Mapped[int | None] = mapped_column(Integer)

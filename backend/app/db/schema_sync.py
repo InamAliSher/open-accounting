@@ -138,6 +138,12 @@ MASTER_AUTHORIZATION_INDEX_SIGNATURES: dict[str, tuple[SQLiteIndexSignature, ...
     ),
     "company_memberships": (
         SQLiteIndexSignature(
+            "uq_company_membership_identity",
+            ("subject_id", "company_id", "company_generation"),
+            unique=True,
+            where="active = 1",
+        ),
+        SQLiteIndexSignature(
             "ix_company_memberships_subject_company_generation",
             ("subject_id", "company_id", "company_generation"),
             unique=False,

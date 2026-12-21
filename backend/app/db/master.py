@@ -11,6 +11,7 @@ from uuid import uuid4
 from ..config import settings
 from .base import MasterBase
 from .errors import DataRecoveryRequiredError
+from .master_migrations import migrate_master_identity_registry
 from .schema_sync import (
     MASTER_AUTHORIZATION_INDEX_SIGNATURES,
     detect_drift,
@@ -218,6 +219,39 @@ def _master_authorization_trigger_definitions() -> dict[str, str]:
     grant_revoked = _canonical_utc_timestamp_sql("NEW.revoked_at")
 
     return {
+        "companies_company_generation_required_insert": """
+            CREATE TRIGGER companies_company_generation_required_insert
+            BEFORE INSERT ON companies
+            WHEN NEW.company_generation IS NULL
+                 OR typeof(NEW.company_generation) != 'integer'
+                 OR NEW.company_generation < 1
+            BEGIN
+                SELECT RAISE(ABORT, 'company integer generation is required');
+            END
+        """,
+        "companies_company_generation_sequence_insert": """
+            CREATE TRIGGER companies_company_generation_sequence_insert
+            BEFORE INSERT ON companies
+            WHEN EXISTS (
+                SELECT 1 FROM company_incarnations WHERE company_id = NEW.id
+            ) AND NEW.company_generation != (
+                SELECT MAX(company_generation) + 1 FROM company_incarnations
+                WHERE company_id = NEW.id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'company integer generation must advance from retained history');
+            END
+        """,
+        "companies_company_generation_immutable": """
+            CREATE TRIGGER companies_company_generation_immutable
+            BEFORE UPDATE OF company_generation ON companies
+            WHEN NEW.company_generation IS NOT OLD.company_generation
+                 OR typeof(NEW.company_generation) != 'integer'
+                 OR NEW.company_generation < 1
+            BEGIN
+                SELECT RAISE(ABORT, 'company integer generation is immutable');
+            END
+        """,
         "authenticated_subjects_subject_id_required_insert": """
             CREATE TRIGGER authenticated_subjects_subject_id_required_insert
             BEFORE INSERT ON authenticated_subjects
@@ -291,6 +325,7 @@ def _master_authorization_trigger_definitions() -> dict[str, str]:
                  OR NEW.subject_id IS NOT OLD.subject_id
                  OR NEW.company_id IS NOT OLD.company_id
                  OR NEW.company_generation IS NOT OLD.company_generation
+                 OR NEW.company_generation_id IS NOT OLD.company_generation_id
                  OR NEW.valid_from IS NOT OLD.valid_from
                  OR NEW.valid_until IS NOT OLD.valid_until
                  OR NEW.created_at IS NOT OLD.created_at
@@ -353,6 +388,69 @@ def _master_authorization_trigger_definitions() -> dict[str, str]:
             BEFORE DELETE ON company_capability_grants
             BEGIN
                 SELECT RAISE(ABORT, 'capability grants cannot be deleted');
+            END
+        """,
+        "reauthorization_audit_no_update": """
+            CREATE TRIGGER reauthorization_audit_no_update
+            BEFORE UPDATE ON trusted_reauthorization_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'reauthorization audit evidence is append-only');
+            END
+        """,
+        "reauthorization_audit_insert_guard": """
+            CREATE TRIGGER reauthorization_audit_insert_guard
+            BEFORE INSERT ON trusted_reauthorization_audit_events
+            WHEN NEW.action NOT IN (
+                     'membership_reauthorized', 'company_deleted',
+                     'company_delete_cleanup_failed'
+                 )
+                 OR NEW.reason NOT IN (
+                     'trusted_reauthorization', 'company_deletion_confirmed',
+                     'post_commit_cleanup_failed'
+                 )
+                 OR (NEW.action = 'membership_reauthorized'
+                     AND NEW.reason != 'trusted_reauthorization')
+                 OR (NEW.action = 'company_deleted'
+                     AND (NEW.reason != 'company_deletion_confirmed'
+                          OR NEW.actor_subject_id != 'system:company-lifecycle'
+                          OR NEW.subject_id != 'system:company-lifecycle'))
+                 OR (NEW.action = 'company_delete_cleanup_failed'
+                     AND (NEW.reason != 'post_commit_cleanup_failed'
+                          OR NEW.actor_subject_id != 'system:company-lifecycle'
+                          OR NEW.subject_id != 'system:company-lifecycle'))
+                 OR NEW.memberships_revoked IS NULL
+                 OR typeof(NEW.memberships_revoked) != 'integer'
+                 OR NEW.memberships_revoked < 0
+            BEGIN
+                SELECT RAISE(ABORT, 'security audit event type or reason code is invalid');
+            END
+        """,
+        "reauthorization_audit_no_delete": """
+            CREATE TRIGGER reauthorization_audit_no_delete
+            BEFORE DELETE ON trusted_reauthorization_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'reauthorization audit evidence is append-only');
+            END
+        """,
+        "company_incarnations_identity_immutable": """
+            CREATE TRIGGER company_incarnations_identity_immutable
+            BEFORE UPDATE ON company_incarnations
+            WHEN NEW.registry_uuid IS NOT OLD.registry_uuid
+                 OR NEW.company_id IS NOT OLD.company_id
+                 OR NEW.company_generation IS NOT OLD.company_generation
+                 OR NEW.created_at IS NOT OLD.created_at
+                 OR (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NOT OLD.deleted_at)
+                 OR (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL
+                     AND NEW.deleted_at < OLD.created_at)
+            BEGIN
+                SELECT RAISE(ABORT, 'company incarnation identity is immutable');
+            END
+        """,
+        "company_incarnations_no_delete": """
+            CREATE TRIGGER company_incarnations_no_delete
+            BEFORE DELETE ON company_incarnations
+            BEGIN
+                SELECT RAISE(ABORT, 'company incarnation history cannot be deleted');
             END
         """,
     }
@@ -572,7 +670,7 @@ def begin_master_immediate(db: Session) -> None:
 
 
 def init_master_db(*, allow_create: bool = False) -> list[str]:
-    """Create master tables and reconcile additive column changes. Idempotent.
+    """Create master tables and apply guarded, versioned registry migrations.
 
     Returns the list of "table.column" entries that were added this call, so
     the caller can log them. ``allow_create`` is reserved for application
@@ -608,9 +706,30 @@ def init_master_db(*, allow_create: bool = False) -> list[str]:
         else:
             os.close(fd)
 
-    MasterBase.metadata.create_all(master_engine)
+    identity_table_names = {
+        "company_incarnations",
+        "trusted_reauthorization_audit_events",
+    }
+    identity_tables = [
+        table
+        for table in MasterBase.metadata.sorted_tables
+        if table.name in identity_table_names
+    ]
+    MasterBase.metadata.create_all(
+        master_engine,
+        tables=[
+            table
+            for table in MasterBase.metadata.sorted_tables
+            if table.name not in identity_table_names
+        ],
+    )
     dropped = _drop_stale_master_columns()
     generation_changes = _ensure_company_generations()
+    identity_changes = migrate_master_identity_registry(
+        settings.master_db_path,
+        settings.data_dir / "master-migration-backups",
+    )
+    MasterBase.metadata.create_all(master_engine, tables=identity_tables)
     added = sync_missing_columns(master_engine, MasterBase)
     auth_changes = _repair_master_authorization_schema()
     with master_engine.connect() as conn:
@@ -627,6 +746,7 @@ def init_master_db(*, allow_create: bool = False) -> list[str]:
     return (
         [f"drop:{c}" for c in dropped]
         + generation_changes
+        + identity_changes
         + added
         + auth_changes
     )

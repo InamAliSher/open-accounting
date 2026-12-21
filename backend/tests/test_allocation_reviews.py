@@ -157,9 +157,16 @@ def decision_authority(tmp_path):
 
     MasterBase.metadata.create_all(engine)
     master_db_module._repair_master_authorization_schema(engine)
-    registry_generation_id = "registry-generation-c1"
+    registry_generation_id = "33333333-3333-4333-8333-333333333333"
     with Session(engine) as session:
-        session.add(Company(id="c1", generation_id=registry_generation_id, name="Synthetic Books"))
+        session.add(
+            Company(
+                id="c1",
+                generation_id=registry_generation_id,
+                company_generation=1,
+                name="Synthetic Books",
+            )
+        )
         session.add(AuthenticatedSubject(
             subject_id="subject-reviewer",
             authentication_method="internal_adapter",
@@ -174,6 +181,7 @@ def decision_authority(tmp_path):
             subject_id="subject-reviewer",
             company_id="c1",
             company_generation=1,
+            company_generation_id=registry_generation_id,
             active=True,
             valid_from=datetime(2026, 1, 1, tzinfo=UTC),
             valid_until=None,
@@ -699,7 +707,9 @@ def test_coordinator_rejects_revoked_permission_and_persists_nothing(
             stale_authorization = require_allocation_review_capability(
                 master_session,
                 _authenticated_reviewer(),
-                CompanyContext("c1", 1),
+                CompanyContext(
+                    "c1", 1, decision_authority["registry_generation_id"]
+                ),
                 "allocation_review_decide",
                 datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC),
             )
@@ -707,7 +717,9 @@ def test_coordinator_rejects_revoked_permission_and_persists_nothing(
         with pytest.raises(TypeError):
             allocation_reviews_service.decide_allocation_review_proposal(
                 authorized_reviewer=stale_authorization,
-                company_context=CompanyContext("c1", 1),
+                company_context=CompanyContext(
+                    "c1", 1, decision_authority["registry_generation_id"]
+                ),
                 company_registry_generation_id=decision_authority["registry_generation_id"],
                 proposal_id=proposal.proposal_id,
                 decision_type="approved",
@@ -1110,6 +1122,7 @@ def test_coordinator_replay_conflicts_on_changed_reviewer_or_reason(
                 subject_id="subject-reviewer-2",
                 company_id="c1",
                 company_generation=1,
+                company_generation_id=decision_authority["registry_generation_id"],
                 active=True,
                 valid_from=datetime(2026, 1, 1, tzinfo=UTC),
                 valid_until=None,

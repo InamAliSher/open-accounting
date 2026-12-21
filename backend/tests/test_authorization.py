@@ -20,6 +20,7 @@ from app.db.schema_sync import MASTER_AUTHORIZATION_INDEX_SIGNATURES, sqlite_ind
 from app.models.master import (
     AuthenticatedSubject,
     CompanyCapabilityGrant,
+    Company,
     CompanyMembership,
 )
 from app.services.authorization import (
@@ -36,6 +37,7 @@ from app.services.authorization import (
     InactiveCompanyMembershipError,
     InvalidAuthenticatedPrincipalError,
     InvalidAuthorizationTimestampError,
+    LegacyMembershipBindingError,
     MissingAuthenticatedPrincipalError,
     SelfApprovalForbiddenError,
     UnknownAuthenticatedSubjectError,
@@ -58,6 +60,16 @@ def master_session(tmp_path):
 
     MasterBase.metadata.create_all(engine)
     master_db._repair_master_authorization_schema(engine)
+    with Session(engine) as setup:
+        setup.add(
+            Company(
+                id="c1",
+                generation_id="11111111-1111-4111-8111-111111111111",
+                company_generation=7,
+                name="Synthetic Books",
+            )
+        )
+        setup.commit()
     session = Session(engine, autoflush=False, autocommit=False)
     yield session
     session.close()
@@ -76,7 +88,11 @@ def principal():
 
 @pytest.fixture
 def company_context():
-    return CompanyContext(company_id="c1", generation=7)
+    return CompanyContext(
+        company_id="c1",
+        generation=7,
+        registry_uuid="11111111-1111-4111-8111-111111111111",
+    )
 
 
 def _add_subject(
@@ -111,6 +127,7 @@ def _add_membership(
     subject_id: str,
     company_id: str,
     generation: int,
+    registry_uuid: str | None = "11111111-1111-4111-8111-111111111111",
     active: bool = True,
     valid_from: datetime | None = None,
     valid_until: datetime | None = None,
@@ -120,6 +137,7 @@ def _add_membership(
         subject_id=subject_id,
         company_id=company_id,
         company_generation=generation,
+        company_generation_id=registry_uuid,
         active=True,
         valid_from=valid_from or datetime(2026, 1, 1, tzinfo=UTC),
         valid_until=valid_until,
@@ -350,6 +368,109 @@ def test_valid_active_membership_and_capability_passes(master_session, company_c
     assert result.membership_id == membership.id
 
 
+def test_legacy_membership_without_registry_uuid_fails_closed(master_session, company_context):
+    _add_subject(master_session, subject_id="subject-123")
+    _add_membership(
+        master_session,
+        subject_id="subject-123",
+        company_id="c1",
+        generation=7,
+        registry_uuid=None,
+    )
+    principal = AuthenticatedPrincipal("subject-123", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None)
+    with pytest.raises(LegacyMembershipBindingError):
+        resolve_company_principal(
+            master_session,
+            principal,
+            company_context,
+            "allocation_review_propose",
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
+def test_membership_registry_uuid_mismatch_fails_closed(master_session, company_context):
+    _add_subject(master_session, subject_id="subject-123")
+    _add_membership(
+        master_session,
+        subject_id="subject-123",
+        company_id="c1",
+        generation=7,
+        registry_uuid="22222222-2222-4222-8222-222222222222",
+    )
+    principal = AuthenticatedPrincipal("subject-123", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None)
+    with pytest.raises(CompanyGenerationMismatchError):
+        resolve_company_principal(
+            master_session,
+            principal,
+            company_context,
+            "allocation_review_propose",
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
+def test_malformed_persisted_membership_registry_uuid_fails_closed(
+    master_session, company_context
+):
+    _add_subject(master_session, subject_id="subject-123")
+    _add_membership(
+        master_session,
+        subject_id="subject-123",
+        company_id="c1",
+        generation=7,
+        registry_uuid="x" * 36,
+    )
+    principal = AuthenticatedPrincipal("subject-123", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None)
+    with pytest.raises(AmbiguousAuthorizationStateError, match="malformed"):
+        resolve_company_principal(
+            master_session,
+            principal,
+            company_context,
+            "allocation_review_propose",
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
+def test_authorization_requires_registry_uuid_in_context(master_session):
+    _add_subject(master_session, subject_id="subject-123")
+    principal = AuthenticatedPrincipal("subject-123", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None)
+    with pytest.raises(CompanyMembershipRequiredError, match="registry UUID"):
+        resolve_company_principal(
+            master_session,
+            principal,
+            CompanyContext("c1", 7),
+            "allocation_review_propose",
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        CompanyContext("missing-company", 7, "11111111-1111-4111-8111-111111111111"),
+        CompanyContext("c1", 8, "11111111-1111-4111-8111-111111111111"),
+        CompanyContext("c1", 7, "22222222-2222-4222-8222-222222222222"),
+    ],
+)
+def test_master_company_id_uuid_and_integer_generation_are_authoritative(
+    master_session, context
+):
+    _add_subject(master_session, subject_id="subject-123")
+    principal = AuthenticatedPrincipal("subject-123", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None)
+    expected_error = (
+        CompanyMembershipRequiredError
+        if context.company_id != "c1"
+        else CompanyGenerationMismatchError
+    )
+    with pytest.raises(expected_error):
+        resolve_company_principal(
+            master_session,
+            principal,
+            context,
+            "allocation_review_propose",
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
 @pytest.mark.parametrize("credential_version", [0, 1])
 def test_authorization_resolution_accepts_persisted_credential_versions(
     master_session, company_context, credential_version
@@ -431,7 +552,11 @@ def test_require_distinct_allocation_reviewer_accepts_different_subjects():
 
 def test_company_context_rejects_invalid_generation():
     with pytest.raises(TypeError):
-        CompanyContext(company_id="c1", generation=True)
+        CompanyContext(
+            company_id="c1",
+            generation=True,
+            registry_uuid="11111111-1111-4111-8111-111111111111",
+        )
 
 
 @pytest.mark.parametrize(
@@ -440,7 +565,17 @@ def test_company_context_rejects_invalid_generation():
 )
 def test_company_context_rejects_noncanonical_company_ids(company_id):
     with pytest.raises((TypeError, ValueError)):
-        CompanyContext(company_id=company_id, generation=7)
+        CompanyContext(
+            company_id=company_id,
+            generation=7,
+            registry_uuid="11111111-1111-4111-8111-111111111111",
+        )
+
+
+@pytest.mark.parametrize("registry_uuid", ["", "not-a-uuid", "11111111111141118111111111111111"])
+def test_company_context_rejects_malformed_registry_uuid(registry_uuid):
+    with pytest.raises((TypeError, ValueError)):
+        CompanyContext(company_id="c1", generation=7, registry_uuid=registry_uuid)
 
 
 @pytest.mark.parametrize(
@@ -814,7 +949,7 @@ def test_no_internal_commit_and_setup_rollback(master_session):
     resolve_company_principal(
         master_session,
         AuthenticatedPrincipal("subject-success", "internal_adapter", datetime(2026, 1, 1, tzinfo=UTC), None),
-        CompanyContext("c1", 7),
+        CompanyContext("c1", 7, "11111111-1111-4111-8111-111111111111"),
         "allocation_review_propose",
         datetime(2026, 1, 2, tzinfo=UTC),
     )
@@ -1265,9 +1400,9 @@ def test_production_master_initialization_rejects_incompatible_populated_schema(
         conn.execute(
             text(
                 "INSERT INTO companies "
-                "(id, generation_id, name, country, base_currency, fy_start_month, "
+                "(id, generation_id, company_generation, name, country, base_currency, fy_start_month, "
                 "gst_registered, default_payment_terms_days) "
-                "VALUES (1, 'legacy-generation', 'Synthetic legacy company', "
+                "VALUES (1, 'legacy-generation', 1, 'Synthetic legacy company', "
                 "'AU', 'AUD', 7, 1, 28)"
             )
         )
@@ -1370,7 +1505,7 @@ def test_composed_policy_requires_capability_and_generation_match(master_session
     _add_grant(master_session, membership_id=p_membership.id, capability="allocation_review_propose")
     _add_grant(master_session, membership_id=r_membership.id, capability="allocation_review_propose")
     with pytest.raises(CapabilityRequiredError):
-        require_allocation_review_policy(master_session, proposer, reviewer, CompanyContext("c1", 7), datetime(2026, 1, 2, tzinfo=UTC))
+        require_allocation_review_policy(master_session, proposer, reviewer, CompanyContext("c1", 7, "11111111-1111-4111-8111-111111111111"), datetime(2026, 1, 2, tzinfo=UTC))
 
     _add_grant(master_session, membership_id=r_membership.id, capability="allocation_review_decide")
-    require_allocation_review_policy(master_session, proposer, reviewer, CompanyContext("c1", 7), datetime(2026, 1, 2, tzinfo=UTC))
+    require_allocation_review_policy(master_session, proposer, reviewer, CompanyContext("c1", 7, "11111111-1111-4111-8111-111111111111"), datetime(2026, 1, 2, tzinfo=UTC))

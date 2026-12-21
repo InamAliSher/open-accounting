@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import re
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.master import (
     AuthenticatedSubject,
+    Company,
     CompanyCapabilityGrant,
     CompanyMembership,
     validate_credential_version,
@@ -59,6 +61,10 @@ class InactiveCompanyMembershipError(RuntimeError):
 
 class CompanyGenerationMismatchError(RuntimeError):
     """The company generation in the request does not match the membership."""
+
+
+class LegacyMembershipBindingError(RuntimeError):
+    """The membership predates a verified company-registry UUID binding."""
 
 
 class CapabilityRequiredError(RuntimeError):
@@ -189,6 +195,7 @@ class CompanyContext:
 
     company_id: str
     generation: int
+    registry_uuid: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.company_id, str):
@@ -204,8 +211,18 @@ class CompanyContext:
 
         if isinstance(self.generation, bool) or not isinstance(self.generation, int):
             raise TypeError("generation must be a nonnegative integer")
-        if self.generation < 0:
-            raise ValueError("generation must be nonnegative")
+        if self.generation < 1:
+            raise ValueError("generation must be positive")
+
+        if self.registry_uuid is not None:
+            if not isinstance(self.registry_uuid, str):
+                raise TypeError("registry_uuid must be a canonical UUID string")
+            try:
+                canonical_uuid = str(UUID(self.registry_uuid))
+            except ValueError as exc:
+                raise ValueError("registry_uuid must be a canonical UUID string") from exc
+            if canonical_uuid != self.registry_uuid:
+                raise ValueError("registry_uuid must be a canonical UUID string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,10 +327,24 @@ def resolve_company_principal(
     trusted = _require_valid_principal(principal)
     if company_context is None or not isinstance(company_context, CompanyContext):
         raise TypeError("company_context must be a CompanyContext")
+    if company_context.registry_uuid is None:
+        raise CompanyMembershipRequiredError("The company registry UUID is required for authorization")
     if required_capability not in ALLOCATION_REVIEW_CAPABILITIES:
         raise CapabilityRequiredError("required capability is not in the supported domain")
 
     normalized_time = _coerce_utc_datetime(operation_at, field_name="operation_at")
+    company = master_db.get(Company, company_context.company_id)
+    if company is None:
+        raise CompanyMembershipRequiredError("The company is not present in the master registry")
+    if company.company_generation != company_context.generation:
+        raise CompanyGenerationMismatchError(
+            "The integer company generation does not match the master registry"
+        )
+    if company.generation_id != company_context.registry_uuid:
+        raise CompanyGenerationMismatchError(
+            "The company registry UUID does not match the master registry"
+        )
+
     subject = _load_subject(master_db, trusted.subject_id)
     if subject is None:
         raise UnknownAuthenticatedSubjectError("The subject is not known to the master registry")
@@ -338,7 +369,33 @@ def resolve_company_principal(
     if not generation_matches:
         raise CompanyGenerationMismatchError("The company generation does not match the requested workspace")
 
-    active_matches = [m for m in generation_matches if m.active]
+    for candidate in generation_matches:
+        binding = candidate.company_generation_id
+        if binding is None:
+            continue
+        try:
+            if str(UUID(binding)) != binding:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise AmbiguousAuthorizationStateError(
+                "A membership has a malformed company registry UUID binding"
+            ) from exc
+
+    registry_matches = [
+        membership
+        for membership in generation_matches
+        if membership.company_generation_id == company_context.registry_uuid
+    ]
+    if not registry_matches:
+        if any(membership.company_generation_id is None for membership in generation_matches):
+            raise LegacyMembershipBindingError(
+                "Legacy membership has no verified company registry UUID binding"
+            )
+        raise CompanyGenerationMismatchError(
+            "The company registry UUID does not match the membership"
+        )
+
+    active_matches = [m for m in registry_matches if m.active]
     if not active_matches:
         raise InactiveCompanyMembershipError("The membership is inactive")
     if len(active_matches) > 1:
