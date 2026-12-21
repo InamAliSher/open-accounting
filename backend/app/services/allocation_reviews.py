@@ -958,11 +958,21 @@ def _current_decision_authority(
         raise AllocationReviewDecisionValidationError("Company is not present in the master registry")
     if company.generation_id != company_registry_generation_id:
         raise AllocationReviewDecisionValidationError("Company registry generation mismatch")
+    if (
+        company_context.registry_uuid is not None
+        and company_context.registry_uuid != company_registry_generation_id
+    ):
+        raise AllocationReviewDecisionValidationError("Company registry UUID context mismatch")
+    bound_company_context = CompanyContext(
+        company_context.company_id,
+        company_context.generation,
+        company_registry_generation_id,
+    )
     operation_at = _coerce_clock()
     reviewer = require_allocation_review_capability(
         master_db,
         authenticated_reviewer,
-        company_context,
+        bound_company_context,
         "allocation_review_decide",
         operation_at,
     )

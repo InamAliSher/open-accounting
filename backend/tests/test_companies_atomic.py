@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from uuid import UUID
@@ -190,12 +191,81 @@ def test_init_master_db_drops_stale_columns_and_allows_new_company(monkeypatch, 
 
 def test_delete_company_removes_db_registry_and_allows_recreate(client):
     from app.config import settings
+    from app.db.master import MasterSession
+    from app.models.master import (
+        AuthenticatedSubject,
+        Company,
+        CompanyCapabilityGrant,
+        CompanyIncarnation,
+        CompanyMembership,
+        TrustedReauthorizationAuditEvent,
+    )
+    from sqlalchemy import select
 
     payload = {"id": "killme", "name": "Kill Me Pty", "marn": "1234567",
                "registered_agent_name": "Jane Smith"}
     created = client.post("/api/v1/companies", json=payload)
     assert created.status_code == 201
     generation_1 = created.json()["generation_id"]
+    with MasterSession() as db:
+        company = db.get(Company, "killme")
+        integer_generation_1 = company.company_generation
+        for subject_id in ("verified-member", "legacy-member", "legacy-other-generation"):
+            db.add(
+                AuthenticatedSubject(
+                    subject_id=subject_id,
+                    authentication_method="internal_adapter",
+                    provider_subject=subject_id,
+                    active=True,
+                    credential_version=0,
+                )
+            )
+        db.flush()
+        memberships = [
+            CompanyMembership(
+                subject_id="verified-member",
+                company_id=company.id,
+                company_generation=company.company_generation,
+                company_generation_id=company.generation_id,
+                active=True,
+                valid_from=datetime.now(UTC),
+                created_at=datetime.now(UTC),
+            ),
+            CompanyMembership(
+                subject_id="legacy-member",
+                company_id=company.id,
+                company_generation=company.company_generation,
+                company_generation_id=None,
+                active=True,
+                valid_from=datetime.now(UTC),
+                created_at=datetime.now(UTC),
+            ),
+            CompanyMembership(
+                subject_id="legacy-other-generation",
+                company_id=company.id,
+                company_generation=99,
+                company_generation_id=None,
+                active=True,
+                valid_from=datetime.now(UTC),
+                created_at=datetime.now(UTC),
+            ),
+        ]
+        db.add_all(memberships)
+        db.flush()
+        grants = [
+            CompanyCapabilityGrant(
+                membership_id=membership.id,
+                capability="allocation_review_propose",
+                active=True,
+                valid_from=datetime.now(UTC),
+                created_at=datetime.now(UTC),
+            )
+            for membership in memberships
+        ]
+        db.add_all(grants)
+        db.commit()
+        membership_ids = [membership.id for membership in memberships]
+        grant_ids = [grant.id for grant in grants]
     headers_1 = {
         "X-Company-Id": "killme",
         "X-Company-Generation": generation_1,
@@ -219,6 +289,45 @@ def test_delete_company_removes_db_registry_and_allows_recreate(client):
     ).status_code == 204
     assert not folder.exists()
     assert client.get("/api/v1/companies").json() == []
+    with MasterSession() as db:
+        deleted_memberships = [
+            db.get(CompanyMembership, membership_id)
+            for membership_id in membership_ids
+        ]
+        assert all(not membership.active for membership in deleted_memberships)
+        assert all(membership.deactivated_at is not None for membership in deleted_memberships)
+        assert [db.get(CompanyCapabilityGrant, grant_id).active for grant_id in grant_ids] == [True, True, True]
+        incarnation = db.get(CompanyIncarnation, generation_1)
+        assert incarnation.deleted_at is not None
+        deletion_events = db.execute(
+            select(TrustedReauthorizationAuditEvent).where(
+                TrustedReauthorizationAuditEvent.action == "company_deleted"
+            )
+        ).scalars().all()
+        assert len(deletion_events) == 1
+        deletion_event = deletion_events[0]
+        assert deletion_event.company_id == "killme"
+        assert deletion_event.registry_uuid == generation_1
+        assert deletion_event.company_generation == integer_generation_1
+        assert deletion_event.memberships_revoked == 3
+        assert deletion_event.reason_code == "company_deletion_confirmed"
+        assert deletion_event.actor_subject_id == "system:company-lifecycle"
+        assert deletion_event.subject_id == "system:company-lifecycle"
+
+    from sqlalchemy.exc import IntegrityError
+
+    with MasterSession() as db:
+        db.add(
+            Company(
+                id="killme",
+                name="Stale Generation Pty",
+                generation_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                company_generation=integer_generation_1,
+            )
+        )
+        with pytest.raises(IntegrityError, match="must advance"):
+            db.commit()
+        db.rollback()
 
     # Deleting a non-existent company → 404.
     assert client.delete("/api/v1/companies/nope?confirm=nope").status_code == 404
@@ -227,6 +336,9 @@ def test_delete_company_removes_db_registry_and_allows_recreate(client):
     recreated = client.post("/api/v1/companies", json=payload)
     assert recreated.status_code == 201
     assert recreated.json()["generation_id"] != generation_1
+    with MasterSession() as db:
+        recreated_company = db.get(Company, "killme")
+        assert recreated_company.company_generation == integer_generation_1 + 1
 
 
 def test_delete_master_commit_failure_restores_staged_company(
@@ -234,6 +346,9 @@ def test_delete_master_commit_failure_restores_staged_company(
 ):
     from app.api.v1 import companies as companies_api
     from app.config import settings
+    from app.db.master import MasterSession
+    from app.models.master import CompanyIncarnation, TrustedReauthorizationAuditEvent
+    from sqlalchemy import select
 
     created = client.post(
         "/api/v1/companies", json={"id": "restoreme", "name": "Restore Me Pty"}
@@ -272,12 +387,87 @@ def test_delete_master_commit_failure_restores_staged_company(
         row["id"]
         for row in client.get("/api/v1/accounts", headers=headers).json()
     ] == account_ids
+    with MasterSession() as db:
+        assert db.execute(
+            select(TrustedReauthorizationAuditEvent).where(
+                TrustedReauthorizationAuditEvent.company_id == "restoreme"
+            )
+        ).scalars().all() == []
+        incarnation = db.execute(
+            select(CompanyIncarnation).where(
+                CompanyIncarnation.registry_uuid == created.json()["generation_id"]
+            )
+        ).scalar_one()
+        assert incarnation.deleted_at is None
 
     deleted = client.delete(
         "/api/v1/companies/restoreme?confirm=restoreme", headers=headers
     )
     assert deleted.status_code == 204, deleted.text
     assert not company_dir.exists()
+    with MasterSession() as db:
+        deletion_events = db.execute(
+            select(TrustedReauthorizationAuditEvent).where(
+                TrustedReauthorizationAuditEvent.company_id == "restoreme"
+            )
+        ).scalars().all()
+        assert [event.action for event in deletion_events] == ["company_deleted"]
+
+
+def test_post_commit_cleanup_failure_records_separate_audit_event(client, monkeypatch):
+    import shutil
+
+    from app.api.v1 import companies as companies_api
+    from app.config import settings
+    from app.db.master import MasterSession
+    from app.models.master import TrustedReauthorizationAuditEvent
+    from sqlalchemy import select
+
+    created = client.post(
+        "/api/v1/companies", json={"id": "cleanup-audit", "name": "Cleanup Audit Pty"}
+    )
+    assert created.status_code == 201, created.text
+    generation_uuid = created.json()["generation_id"]
+    headers = {
+        "X-Company-Id": "cleanup-audit",
+        "X-Company-Generation": generation_uuid,
+    }
+    company_dir = settings.company_dir("cleanup-audit")
+    staged_dir = company_dir.with_name(f".cleanup-audit.deleting-{generation_uuid}")
+    real_rmtree = shutil.rmtree
+
+    def fail_staged_cleanup(path, *args, **kwargs):
+        if Path(path) == staged_dir:
+            raise OSError("synthetic cleanup failure")
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(companies_api.shutil, "rmtree", fail_staged_cleanup)
+        response = client.delete(
+            "/api/v1/companies/cleanup-audit?confirm=cleanup-audit",
+            headers=headers,
+        )
+    assert response.status_code == 503, response.text
+    assert not company_dir.exists()
+    assert staged_dir.is_dir()
+    with MasterSession() as db:
+        events = db.execute(
+            select(TrustedReauthorizationAuditEvent).where(
+                TrustedReauthorizationAuditEvent.company_id == "cleanup-audit"
+            ).order_by(TrustedReauthorizationAuditEvent.id)
+        ).scalars().all()
+        assert [event.action for event in events] == [
+            "company_deleted",
+            "company_delete_cleanup_failed",
+        ]
+        assert [event.reason_code for event in events] == [
+            "company_deletion_confirmed",
+            "post_commit_cleanup_failed",
+        ]
+        assert all(event.registry_uuid == generation_uuid for event in events)
+        assert all(event.company_generation == 1 for event in events)
+        assert all(event.actor_subject_id == "system:company-lifecycle" for event in events)
+    real_rmtree(staged_dir)
 
 
 def test_generation_rejects_stale_reused_company_before_db_open(client, monkeypatch):

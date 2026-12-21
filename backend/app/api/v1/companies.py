@@ -1,7 +1,9 @@
 import shutil
-from datetime import date
+from datetime import UTC, date, datetime
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,7 +17,12 @@ from ...db.company import (
 from ...db.errors import DataRecoveryRequiredError
 from ...db.master import begin_master_immediate
 from ...deps import get_master_db, require_company_identity
-from ...models.master import Company
+from ...models.master import (
+    Company,
+    CompanyIncarnation,
+    CompanyMembership,
+    TrustedReauthorizationAuditEvent,
+)
 from ...models.company import BankTransaction
 from ...schemas.company import CompanyCreate, CompanyOut, CompanyUpdate
 from ...services.bank_accounts import seed_default_bank_accounts
@@ -49,8 +56,26 @@ def _create_company_locked(payload: CompanyCreate, db: Session):
             f"unregistered directory {company_dir}. Recover or relocate that "
             "directory before retrying."
         )
-    company = Company(**payload.model_dump())
+    prior_generation = db.execute(
+        select(func.max(CompanyIncarnation.company_generation)).where(
+            CompanyIncarnation.company_id == payload.id
+        )
+    ).scalar_one()
+    company = Company(
+        **payload.model_dump(),
+        company_generation=(prior_generation or 0) + 1,
+        generation_id=str(uuid4()),
+    )
     db.add(company)
+    db.flush()
+    db.add(
+        CompanyIncarnation(
+            registry_uuid=company.generation_id,
+            company_id=company.id,
+            company_generation=company.company_generation,
+            created_at=company.created_at,
+        )
+    )
 
     # Provision per-company database + seed default CoA + default bank accounts
     # BEFORE committing the master row: a provisioning failure must not leave a
@@ -311,6 +336,44 @@ def _delete_company_locked(
     company_dir.replace(staged_dir)
 
     try:
+        deleted_at = datetime.now(UTC)
+        incarnation = db.get(CompanyIncarnation, company.generation_id)
+        if (
+            incarnation is None
+            or incarnation.company_id != company.id
+            or incarnation.company_generation != company.company_generation
+            or incarnation.deleted_at is not None
+        ):
+            raise DataRecoveryRequiredError(
+                f"Company '{company_id}' has no matching active incarnation history; "
+                "the registry deletion was refused."
+            )
+        deleted_company_id = company.id
+        deleted_registry_uuid = company.generation_id
+        deleted_company_generation = company.company_generation
+        revoked = db.execute(
+            update(CompanyMembership)
+            .where(
+                CompanyMembership.company_id == company.id,
+                CompanyMembership.active.is_(True),
+            )
+            .values(active=False, deactivated_at=deleted_at)
+        )
+        incarnation.deleted_at = deleted_at
+        db.add(
+            TrustedReauthorizationAuditEvent(
+                action="company_deleted",
+                actor_subject_id="system:company-lifecycle",
+                subject_id="system:company-lifecycle",
+                company_id=company.id,
+                company_generation=company.company_generation,
+                registry_uuid=company.generation_id,
+                capabilities_json="[]",
+                reason_code="company_deletion_confirmed",
+                created_at=deleted_at,
+                memberships_revoked=max(revoked.rowcount or 0, 0),
+            )
+        )
         db.delete(company)
         _commit_company_delete(db)
     except Exception as commit_error:
@@ -341,10 +404,34 @@ def _delete_company_locked(
     try:
         shutil.rmtree(staged_dir)
     except Exception as cleanup_error:
+        try:
+            begin_master_immediate(db)
+            db.add(
+                TrustedReauthorizationAuditEvent(
+                    action="company_delete_cleanup_failed",
+                    actor_subject_id="system:company-lifecycle",
+                    subject_id="system:company-lifecycle",
+                    company_id=deleted_company_id,
+                    company_generation=deleted_company_generation,
+                    registry_uuid=deleted_registry_uuid,
+                    capabilities_json="[]",
+                    reason_code="post_commit_cleanup_failed",
+                    created_at=datetime.now(UTC),
+                    memberships_revoked=max(revoked.rowcount or 0, 0),
+                )
+            )
+            db.commit()
+        except Exception as audit_error:
+            db.rollback()
+            raise DataRecoveryRequiredError(
+                f"Company '{company_id}' was deleted, but post-commit cleanup "
+                "failed and its cleanup audit event could not be recorded. "
+                "Preserve the staged data for operator review."
+            ) from audit_error
         raise DataRecoveryRequiredError(
             f"Company '{company_id}' was removed from the master registry, but "
-            f"its staged data remains at {staged_dir}. Preserve it until an "
-            "operator confirms backup and cleanup."
+            "post-commit filesystem cleanup failed. Preserve the staged data "
+            "for operator review."
         ) from cleanup_error
     return None
 
