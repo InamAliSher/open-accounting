@@ -3,11 +3,11 @@
 Two-step pipeline:
 
   1. preview(file, bank_account_id) → returns parsed rows with proposed
-     column mapping, dedup status (NEW / DUPLICATE), and rule-match
-     suggestions. NO writes.
+      column mapping, source-aware identity/review status, and rule-match
+      suggestions. NO writes.
   2. commit(bank_account_id, rows_payload) → writes only the rows the
      caller explicitly accepted, applies their (possibly overridden)
-     account_id / tax_code, sets dedup_key so re-imports don't double up.
+      account_id / tax_code, and persists stable import-instance row identity.
 
 Supported formats: .csv and .xlsx (the same parser core that powers the
 invoice spreadsheet import).
@@ -26,6 +26,7 @@ import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -71,6 +72,7 @@ BANK_FIELDS = [
     "occurred_at",   # required
     "memo",          # narrative / description / details
     "counter_party_name",
+    "provider_transaction_id",
     "amount",        # signed; positive = IN
     "debit",         # unsigned OUT
     "credit",        # unsigned IN
@@ -93,6 +95,14 @@ _HINTS: dict[str, list[str]] = {
         "counter_party_name",
         "对方",
     ],
+    "provider_transaction_id": [
+        "transaction id",
+        "transaction identifier",
+        "transaction reference",
+        "transaction ref",
+        "reference id",
+        "bank transaction id",
+    ],
     "amount": ["amount", "value", "金额"],
     "debit": ["debit", "withdrawal", "out", "支出", "借方"],
     "credit": ["credit", "deposit", "in", "收入", "贷方"],
@@ -103,6 +113,7 @@ _SUBSTRING_FIELD_ORDER = [
     "occurred_at",
     "memo",
     "counter_party_name",
+    "provider_transaction_id",
     "debit",
     "credit",
     "amount",
@@ -166,6 +177,25 @@ def _looks_like_transaction_row(cells: list[Any]) -> bool:
     )
 
 
+def _parse_bank_import_decimal(value: Any) -> str | None:
+    parsed = _parse_decimal(value)
+    if parsed is None:
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        original = Decimal(str(value))
+    else:
+        raw = str(value).strip().replace(",", "").replace("$", "").replace("AUD", "").strip()
+        if raw.startswith("(") and raw.endswith(")"):
+            raw = "-" + raw[1:-1].strip()
+        try:
+            original = Decimal(raw.lstrip("+"))
+        except InvalidOperation:
+            return None
+    if not original.is_finite() or original != Decimal(parsed):
+        raise ValueError("Bank statement amounts must be exact to the cent")
+    return parsed
+
+
 def _synthesize_headers(row: list[Any]) -> list[str]:
     """Name the columns of a header-less CSV by cell shape. CommBank's NetBank
     export is Date, Amount(signed), Description, Balance with no header row."""
@@ -186,7 +216,11 @@ def _synthesize_headers(row: list[Any]) -> list[str]:
 
 
 def parse_statement(
-    *, content: bytes, filename: str, bank_format: str | None = None
+    *,
+    content: bytes,
+    filename: str,
+    bank_format: str | None = None,
+    mapping: dict[str, int | None] | None = None,
 ) -> dict[str, Any]:
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext in {"xlsx", "xlsm"}:
@@ -209,7 +243,19 @@ def parse_statement(
     else:
         raise ValueError(f"Unsupported format: .{ext} (use .csv, .xlsx or .pdf)")
 
-    mapping = propose_mapping(headers)
+    proposed_mapping = propose_mapping(headers)
+    if mapping is not None:
+        if not isinstance(mapping, dict) or set(mapping) - set(BANK_FIELDS):
+            raise ValueError("Column mapping contains an unsupported field")
+        chosen_mapping = {field: mapping.get(field) for field in BANK_FIELDS}
+        indexes = [index for index in chosen_mapping.values() if index is not None]
+        if any(not isinstance(index, int) or isinstance(index, bool) for index in indexes):
+            raise ValueError("Column mapping contains an invalid column index")
+        if any(index < 0 or index >= len(headers) for index in indexes):
+            raise ValueError("Column mapping contains an invalid column index")
+        if len(indexes) != len(set(indexes)):
+            raise ValueError("A statement column cannot map to multiple fields")
+        proposed_mapping = chosen_mapping
     rows_out: list[dict[str, Any]] = []
     for i, raw in enumerate(data_rows, start=2):
         if all(c is None or (isinstance(c, str) and not c.strip()) for c in raw):
@@ -222,7 +268,7 @@ def parse_statement(
 
     return {
         "headers": headers,
-        "mapping": mapping,
+        "mapping": proposed_mapping,
         "rows": rows_out,
         "field_options": BANK_FIELDS,
     }
@@ -249,6 +295,7 @@ def _row_to_txn_shape(
     occurred_at = _parse_date(cell("occurred_at"))
     memo = _cell_to_str(cell("memo")) or None
     counter = _cell_to_str(cell("counter_party_name")) or None
+    provider_id = _cell_to_str(cell("provider_transaction_id")).strip() or None
 
     debit_raw = cell("debit")
     credit_raw = cell("credit")
@@ -257,9 +304,9 @@ def _row_to_txn_shape(
     direction: str | None = None
     amount: Decimal | None = None
 
-    debit = _parse_decimal(debit_raw) if debit_raw not in (None, "") else None
-    credit = _parse_decimal(credit_raw) if credit_raw not in (None, "") else None
-    signed = _parse_decimal(amount_raw) if amount_raw not in (None, "") else None
+    debit = _parse_bank_import_decimal(debit_raw) if debit_raw not in (None, "") else None
+    credit = _parse_bank_import_decimal(credit_raw) if credit_raw not in (None, "") else None
+    signed = _parse_bank_import_decimal(amount_raw) if amount_raw not in (None, "") else None
 
     # A single row with BOTH a debit and a credit is ambiguous — we can't tell
     # the direction, so flag it rather than silently pick one and drop the other.
@@ -285,6 +332,7 @@ def _row_to_txn_shape(
         "occurred_at": occurred_at,
         "memo": memo,
         "counter_party_name": counter,
+        "provider_transaction_id": provider_id,
         "direction": direction,
         "amount": str(amount) if amount is not None else None,
         "ambiguous": ambiguous,
@@ -322,12 +370,11 @@ def compute_dedup_key(
     memo: str | None,
     counter_party_name: str | None,
 ) -> str:
-    """Stable SHA-256 hash. Same logical txn → same hash, regardless of
-    whether import is via CSV or XLSX or a re-import of the same statement.
+    """Legacy semantic fingerprint retained for preview/API compatibility.
 
     Memo and counter-party are normalised (trim + lowercase + collapse
-    whitespace) so trivial formatting changes don't break dedup.  A structured
-    JSON tuple avoids delimiter-collision ambiguity between text fields.
+    whitespace). Persistence uses occurrence-aware import row keys instead,
+    so repeated identical statement rows remain distinct.
     """
     amt = Decimal(str(amount)).quantize(Decimal("0.01"))
     occ = (
@@ -372,6 +419,45 @@ def existing_dedup_keys(
 
 def _norm_text(value: str | None) -> str:
     return " ".join((value or "").lower().split())
+
+
+def _identity_hash(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _provider_namespace(
+    *, bank_format: str | None,
+) -> str | None:
+    if not bank_format or bank_format.strip().lower() == "auto":
+        return None
+    source = re.sub(r"[^a-z0-9._:-]+", "-", bank_format.strip().lower()).strip("-")
+    return f"provider:{source[:80]}" if source else None
+
+
+def _same_provider_transaction(
+    existing: tuple[Any, ...], shape: dict[str, Any]
+) -> bool:
+    direction, amount, occurred_at, memo, counter_party = existing
+    shape_date = shape.get("occurred_at")
+    shape_date_text = (
+        shape_date.isoformat() if isinstance(shape_date, date) else shape_date
+    )
+    return (
+        (direction.value if hasattr(direction, "value") else str(direction))
+        == shape.get("direction")
+        and Decimal(amount).quantize(Decimal("0.01"))
+        == Decimal(str(shape.get("amount"))).quantize(Decimal("0.01"))
+        and occurred_at.isoformat() == shape_date_text
+        and _norm_text(memo) == _norm_text(shape.get("memo"))
+        and _norm_text(counter_party)
+        == _norm_text(shape.get("counter_party_name"))
+    )
 
 
 def existing_txn_fingerprints(
@@ -628,6 +714,10 @@ def match_rule(
 # ---------------------------------------------------------------------------
 
 
+class BankImportPreviewConflictError(ValueError):
+    pass
+
+
 def preview_import(
     db: Session,
     *,
@@ -635,7 +725,10 @@ def preview_import(
     content: bytes,
     filename: str,
     bank_format: str | None = None,
+    mapping: dict[str, int | None] | None = None,
     gst_registered: bool,
+    company_id: str | None = None,
+    company_generation: str | None = None,
 ) -> dict[str, Any]:
     bank = db.get(BankAccount, bank_account_id)
     if bank is None:
@@ -643,14 +736,47 @@ def preview_import(
     if not bank.is_active:
         raise ValueError(f"Bank account {bank.name} is inactive")
 
-    parsed = parse_statement(content=content, filename=filename, bank_format=bank_format)
+    parsed = parse_statement(
+        content=content,
+        filename=filename,
+        bank_format=bank_format,
+        mapping=mapping,
+    )
     rules = load_active_rules(db)
     accounts_by_code = _accounts_by_code(db)
 
     # First pass: materialise rows + compute dedup keys.
     materialised: list[dict[str, Any]] = []
     for row in parsed["rows"]:
-        shape = _row_to_txn_shape(row["raw"], parsed["mapping"])
+        try:
+            shape = _row_to_txn_shape(row["raw"], parsed["mapping"])
+        except ValueError as exc:
+            materialised.append({
+                "row_no": row["row_no"],
+                "cells": row["cells"],
+                "parsed": {
+                    "occurred_at": None,
+                    "memo": None,
+                    "counter_party_name": None,
+                    "provider_transaction_id": None,
+                    "direction": None,
+                    "amount": None,
+                    "ambiguous": False,
+                },
+                "ok": False,
+                "issue": str(exc),
+            })
+            continue
+        provider_id = shape.get("provider_transaction_id")
+        if provider_id and len(provider_id) > 200:
+            materialised.append({
+                "row_no": row["row_no"],
+                "cells": row["cells"],
+                "parsed": shape,
+                "ok": False,
+                "issue": "Provider transaction ID exceeds the supported length",
+            })
+            continue
         if shape.get("ambiguous"):
             materialised.append({
                 "row_no": row["row_no"],
@@ -690,41 +816,12 @@ def preview_import(
             "ok": True,
         })
 
-    # Look up which dedup keys are already in the DB.
-    seen_keys = existing_dedup_keys(
-        db,
-        bank_account_id=bank_account_id,
-        keys=[m["dedup_key"] for m in materialised if m.get("ok")],
-    )
-    # Fingerprint index of EVERY existing txn on the account (incl. manual rows
-    # with no dedup_key) so a row duplicating one of those is still flagged.
     existing_index = existing_txn_fingerprints(db, bank_account_id=bank_account_id)
 
-    # Second pass: rule matching + dedup status. `batch_seen` catches rows that
-    # duplicate an EARLIER row in the same file — commit already skips these
-    # (seen.add per payload row), so the preview must show it too or the count
-    # ("Will import N") won't match what commit actually creates.
-    batch_seen: set[str] = set()
     for m in materialised:
         if not m.get("ok"):
             continue
         p = m["parsed"]
-        dk = m["dedup_key"]
-        is_batch_dup = dk in batch_seen
-        if not is_batch_dup:
-            batch_seen.add(dk)
-        m["is_duplicate"] = (
-            dk in seen_keys
-            or is_batch_dup
-            or fingerprint_is_duplicate(
-                existing_index,
-                direction=p["direction"],
-                amount=p["amount"],
-                occurred_at=p["occurred_at"],
-                memo=p["memo"],
-                counter_party=p["counter_party_name"],
-            )
-        )
         rule = match_rule(
             rules,
             direction=p["direction"],
@@ -789,12 +886,182 @@ def preview_import(
             m["suggested_tax_code"] = "none"
             m["suggested_gst_amount"] = "0.00"
 
+    provider_namespace = _provider_namespace(
+        bank_format=bank_format,
+    )
+    occurrences: dict[str, int] = {}
+    for row in materialised:
+        shape = row["parsed"]
+        provider_id = (shape.get("provider_transaction_id") or "").strip() or None
+        row_namespace = provider_namespace if provider_id else None
+        occurred_at = shape.get("occurred_at")
+        fingerprint = _identity_hash([
+            occurred_at.isoformat() if isinstance(occurred_at, date) else occurred_at,
+            shape.get("direction"),
+            shape.get("amount"),
+            _norm_text(shape.get("memo")),
+            _norm_text(shape.get("counter_party_name")),
+            provider_id,
+            row_namespace,
+        ])
+        occurrences[fingerprint] = occurrences.get(fingerprint, 0) + 1
+        row["row_key"] = _identity_hash([fingerprint, occurrences[fingerprint]])
+        row["provider_namespace"] = row_namespace
+
+    statement_key = _identity_hash(sorted(row["row_key"] for row in materialised))
+    valid_rows = [row for row in materialised if row.get("ok")]
+    stored_rows = (
+        db.query(
+            BankTransaction.id,
+            BankTransaction.dedup_key,
+            BankTransaction.provider_namespace,
+            BankTransaction.provider_transaction_id,
+            BankTransaction.import_statement_key,
+            BankTransaction.import_instance_id,
+            BankTransaction.import_row_key,
+            BankTransaction.direction,
+            BankTransaction.amount,
+            BankTransaction.occurred_at,
+            BankTransaction.memo,
+            BankTransaction.counter_party_name,
+        )
+        .filter(BankTransaction.bank_account_id == bank_account_id)
+        .order_by(BankTransaction.id)
+        .all()
+    )
+    identity_snapshot: list[list[Any]] = []
+    existing_provider_rows: dict[tuple[str, str], tuple[Any, ...]] = {}
+    existing_instances: set[str] = set()
+    existing_import_rows: set[tuple[str, str]] = set()
+    for stored in stored_rows:
+        (
+            transaction_id,
+            dedup_key,
+            namespace,
+            provider_id,
+            stored_statement_key,
+            instance_id,
+            import_row_key,
+            direction,
+            amount,
+            occurred_at,
+            memo,
+            counter_party,
+        ) = stored
+        identity_snapshot.append([
+            transaction_id,
+            dedup_key,
+            namespace,
+            provider_id,
+            stored_statement_key,
+            instance_id,
+            import_row_key,
+            direction.value if hasattr(direction, "value") else str(direction),
+            str(amount),
+            occurred_at.isoformat(),
+            memo,
+            counter_party,
+        ])
+        if namespace and provider_id:
+            existing_provider_rows[(namespace, provider_id)] = (
+                direction,
+                amount,
+                occurred_at,
+                memo,
+                counter_party,
+            )
+        if stored_statement_key == statement_key and instance_id:
+            existing_instances.add(instance_id)
+        if instance_id and import_row_key:
+            existing_import_rows.add((instance_id, import_row_key))
+
+    prior_instances = sorted(existing_instances)
+    has_provider_ids = bool(valid_rows) and all(
+        row["parsed"].get("provider_transaction_id") for row in valid_rows
+    )
+    statement_review_required = bool(prior_instances) and not has_provider_ids
+    batch_provider_rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in valid_rows:
+        row["is_duplicate"] = False
+        shape = row["parsed"]
+        provider_id = (shape.get("provider_transaction_id") or "").strip() or None
+        if provider_id:
+            if row["provider_namespace"] is None:
+                row["review_blocked"] = True
+                row["review_reason"] = "provider_namespace_required"
+                continue
+            provider_key = (row["provider_namespace"], provider_id)
+            batch_existing = batch_provider_rows.get(provider_key)
+            if batch_existing is not None:
+                if _same_provider_transaction(
+                    (
+                        batch_existing["direction"],
+                        Decimal(batch_existing["amount"]),
+                        date.fromisoformat(batch_existing["occurred_at"]),
+                        batch_existing["memo"],
+                        batch_existing["counter_party_name"],
+                    ),
+                    shape,
+                ):
+                    row["is_duplicate"] = True
+                else:
+                    row["review_blocked"] = True
+                    row["review_reason"] = "provider_id_conflict"
+                continue
+            batch_provider_rows[provider_key] = shape
+            existing_provider = existing_provider_rows.get(provider_key)
+            if existing_provider is not None:
+                if _same_provider_transaction(existing_provider, shape):
+                    row["is_duplicate"] = True
+                else:
+                    row["review_blocked"] = True
+                    row["review_reason"] = "provider_id_conflict"
+            continue
+
+        if statement_review_required:
+            row["requires_review"] = True
+            row["review_reason"] = "identical_statement"
+        elif fingerprint_is_duplicate(
+            existing_index,
+            direction=shape["direction"],
+            amount=shape["amount"],
+            occurred_at=shape["occurred_at"],
+            memo=shape["memo"],
+            counter_party=shape["counter_party_name"],
+        ):
+            row["requires_review"] = True
+            row["review_reason"] = "matching_existing_transaction"
+
+    for row in materialised:
+        row["import_statement_key"] = statement_key
+
+    preview_key = _identity_hash({
+        "bank_account_id": bank_account_id,
+        "file_sha256": hashlib.sha256(content).hexdigest(),
+        "filename": filename,
+        "bank_format": bank_format,
+        "mapping": parsed["mapping"],
+        "provider_namespace": provider_namespace,
+        "identity_snapshot": identity_snapshot,
+        "company_id": company_id,
+        "company_generation": company_generation,
+        "gst_registered": gst_registered,
+    })
+
     return {
         "bank_account_id": bank_account_id,
+        "preview_key": preview_key,
+        "import_statement_key": statement_key,
+        "has_provider_ids": has_provider_ids,
+        "statement_review_required": statement_review_required,
+        "existing_import_count": len(prior_instances),
+        "existing_import_instances": prior_instances,
         "headers": parsed["headers"],
         "mapping": parsed["mapping"],
         "field_options": parsed["field_options"],
         "rows": materialised,
+        "_existing_import_rows": existing_import_rows,
+        "_existing_provider_rows": existing_provider_rows,
     }
 
 
@@ -885,6 +1152,13 @@ def _canonical_commit_row(
         raise _commit_row_error(row_index, "memo must be text")
     if counter_party is not None and not isinstance(counter_party, str):
         raise _commit_row_error(row_index, "counter_party_name must be text")
+    if memo is not None and len(memo) > 500:
+        raise _commit_row_error(row_index, "memo exceeds the 500-character limit")
+    if counter_party is not None and len(counter_party) > 200:
+        raise _commit_row_error(
+            row_index,
+            "counter_party_name exceeds the 200-character limit",
+        )
 
     return {
         "row_index": row_index,
@@ -914,63 +1188,131 @@ def commit_import(
     db: Session,
     *,
     bank_account_id: int,
+    content: bytes,
+    filename: str,
+    bank_format: str | None,
+    preview_key: str,
+    mapping: dict[str, int | None],
+    import_mode: str,
+    same_import_instance_id: str | None,
     rows: list[dict[str, Any]],
     gst_registered: bool,
+    company_id: str | None = None,
+    company_generation: str | None = None,
 ) -> dict[str, Any]:
-    """Write the rows the user accepted.
-
-    Each row in `rows` must carry:
-      - occurred_at (date)
-      - direction ("in" | "out")
-      - amount (Decimal, positive)
-      - dedup_key (legacy wire field; ignored and recomputed server-side)
-      - account_id (int | None)
-      - tax_code (TaxCode value)
-      - memo (str | None)
-      - counter_party_name (str | None)
-      - gst_amount (Decimal, default 0)
-
-    Rows that duplicate an existing transaction are silently skipped: by
-    dedup_key (exact re-import) AND by fingerprint (amount+date+direction with
-    memo/counter-party overlap) so a row duplicating a MANUALLY-entered
-    transaction — which has no dedup_key — is enforced server-side too, not only
-    flagged in the preview. Guards against double-counting bank cash / GST / P&L
-    / BAS even if a caller submits a preview-flagged duplicate.
-    """
+    """Reparse a previewed statement and apply only its keyed user decisions."""
     begin_sqlite_immediate(db)
+    preview = preview_import(
+        db,
+        bank_account_id=bank_account_id,
+        content=content,
+        filename=filename,
+        bank_format=bank_format,
+        mapping=mapping,
+        gst_registered=gst_registered,
+        company_id=company_id,
+        company_generation=company_generation,
+    )
+    if preview["preview_key"] != preview_key:
+        raise BankImportPreviewConflictError(
+            "The uploaded file, mapping, company, or transaction state changed after preview"
+        )
+
+    decisions: dict[str, dict[str, Any]] = {}
+    for row_index, decision in enumerate(rows, start=1):
+        row_key = decision.get("row_key")
+        if not isinstance(row_key, str) or row_key in decisions:
+            raise _commit_row_error(row_index, "row identity is invalid or repeated")
+        decisions[row_key] = decision
+    preview_by_key = {row["row_key"]: row for row in preview["rows"]}
+    if decisions.keys() != preview_by_key.keys():
+        raise ValueError("Commit decisions do not match the previewed row identities")
+
+    prior_instances = preview["existing_import_instances"]
+    if preview["statement_review_required"]:
+        if import_mode == "same_import":
+            if same_import_instance_id not in prior_instances:
+                raise ValueError("Select an existing import instance to replay")
+        elif import_mode != "independent_import":
+            raise ValueError("Choose whether this is the same or an independent import")
+    elif import_mode != "new_import" or same_import_instance_id is not None:
+        raise ValueError("The selected import mode does not match the preview")
+
+    if import_mode == "same_import":
+        instance_id = same_import_instance_id
+    elif import_mode == "independent_import":
+        instance_id = str(uuid4())
+    else:
+        instance_id = str(uuid5(NAMESPACE_URL, f"open-accounting-import:{preview_key}"))
     bank = db.get(BankAccount, bank_account_id)
     if bank is None:
         raise ValueError(f"Bank account {bank_account_id} not found")
     if not bank.is_active:
         raise ValueError(f"Bank account {bank.name} is inactive")
 
-    canonical_rows = [
-        _canonical_commit_row(
-            row,
-            row_index=row_index,
-            bank_account_id=bank_account_id,
-        )
-        for row_index, row in enumerate(rows, start=1)
-    ]
-
-    seen = existing_dedup_keys(
-        db,
-        bank_account_id=bank_account_id,
-        keys=[row["dedup_key"] for row in canonical_rows],
-    )
-    existing_index = existing_txn_fingerprints(db, bank_account_id=bank_account_id)
+    existing_import_rows = preview["_existing_import_rows"]
+    existing_provider_rows = preview["_existing_provider_rows"]
 
     created = 0
     skipped = 0
-    for row in canonical_rows:
-        row_index = row["row_index"]
-        dk = row["dedup_key"]
-        if dk in seen:
+    for row_index, preview_row in enumerate(preview["rows"], start=1):
+        decision = decisions[preview_row["row_key"]]
+        if not preview_row.get("ok"):
+            if decision.get("include"):
+                raise _commit_row_error(row_index, "invalid preview rows cannot be included")
+            continue
+        if preview_row.get("review_blocked"):
+            if decision.get("include"):
+                if preview_row.get("review_reason") == "provider_namespace_required":
+                    raise _commit_row_error(
+                        row_index,
+                        "select a bank/provider source for provider transaction IDs",
+                    )
+                raise _commit_row_error(row_index, "provider transaction ID conflicts; row cannot be imported")
+            continue
+
+        shape = preview_row["parsed"]
+        provider_id = (shape.get("provider_transaction_id") or "").strip() or None
+        provider_namespace = preview_row.get("provider_namespace") if provider_id else None
+        identity_pair = (instance_id, preview_row["row_key"])
+        if preview_row.get("is_duplicate") or identity_pair in existing_import_rows:
             skipped += 1
             continue
-        direction = row["direction"]
-        tc = row["tax_code"]
-        gst_amount = row["gst_amount"]
+        if not decision.get("include"):
+            continue
+
+        if provider_id:
+            existing_provider = existing_provider_rows.get(
+                (provider_namespace, provider_id)
+            )
+            if existing_provider is not None:
+                if _same_provider_transaction(existing_provider, shape):
+                    skipped += 1
+                    continue
+                raise _commit_row_error(
+                    row_index,
+                    "provider transaction ID conflicts with an existing transaction",
+                )
+
+        canonical = _canonical_commit_row(
+            {
+                "occurred_at": shape["occurred_at"],
+                "direction": shape["direction"],
+                "amount": shape["amount"],
+                "account_id": decision.get("account_id"),
+                "tax_code": decision.get("tax_code"),
+                "memo": shape["memo"],
+                "counter_party_name": shape["counter_party_name"],
+                "gst_amount": decision.get("gst_amount", Decimal("0")),
+                "invoice_allocations": decision.get("invoice_allocations") or [],
+                "unapplied_account_id": decision.get("unapplied_account_id"),
+            },
+            row_index=row_index,
+            bank_account_id=bank_account_id,
+        )
+        direction = canonical["direction"]
+        tc = canonical["tax_code"]
+        gst_amount = canonical["gst_amount"]
         try:
             gst_policy.require_gst_registered_for_amount(
                 gst_registered=gst_registered,
@@ -984,30 +1326,13 @@ def commit_import(
             ) from exc
         if not gst_registered:
             tc = TaxCode.NONE
-        amount = row["amount"]
-        occurred_at = row["occurred_at"]
-        memo = row["memo"]
-        counter_party = row["counter_party_name"]
-        # Skip a row that duplicates a transaction that was ALREADY on the
-        # account before this payload (including manual rows with no dedup_key) —
-        # the same fingerprint the preview flags with, so "Will import N" matches
-        # what commit creates. The index is built once from the DB and NOT
-        # extended with rows created in this batch: two genuinely distinct
-        # same-day/same-amount payments to the same payee (different memos, hence
-        # different dedup_keys) are legitimately imported, not silently collapsed.
-        if fingerprint_is_duplicate(
-            existing_index,
-            direction=direction.value,
-            amount=amount,
-            occurred_at=occurred_at,
-            memo=memo,
-            counter_party=counter_party,
-        ):
-            skipped += 1
-            continue
-        account_id = row["account_id"]
-        invoice_allocations = row["invoice_allocations"]
-        unapplied_account_id = row["unapplied_account_id"]
+        amount = canonical["amount"]
+        occurred_at = canonical["occurred_at"]
+        memo = canonical["memo"]
+        counter_party = canonical["counter_party_name"]
+        account_id = canonical["account_id"]
+        invoice_allocations = canonical["invoice_allocations"]
+        unapplied_account_id = canonical["unapplied_account_id"]
         acc = None
         if account_id is not None:
             acc = db.get(Account, account_id)
@@ -1083,7 +1408,12 @@ def commit_import(
             account_id=account_id,
             gst_amount=gst_amount,
             tax_code=tc,
-            dedup_key=dk,
+            dedup_key=_identity_hash([instance_id, preview_row["row_key"]]),
+            provider_namespace=provider_namespace,
+            provider_transaction_id=provider_id,
+            import_statement_key=preview["import_statement_key"],
+            import_instance_id=instance_id,
+            import_row_key=preview_row["row_key"],
         )
         db.add(txn)
         try:
@@ -1107,6 +1437,14 @@ def commit_import(
             txn.gst_amount = Decimal("0.00")
             txn.tax_code = TaxCode.NONE
         created += 1
-        seen.add(dk)  # don't double-add within the same payload
+        existing_import_rows.add(identity_pair)
+        if provider_id:
+            existing_provider_rows[(provider_namespace, provider_id)] = (
+                direction,
+                amount,
+                occurred_at,
+                memo,
+                counter_party,
+            )
 
     return {"created": created, "skipped_duplicates": skipped}

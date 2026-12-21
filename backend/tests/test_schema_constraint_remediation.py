@@ -69,6 +69,76 @@ def test_allocation_batch_migration_leaves_schema_drift_clean(tmp_path):
     engine.dispose()
 
 
+def test_bank_import_identity_indexes_repair_idempotently_and_leave_clean_drift(
+    tmp_path,
+):
+    engine = _engine(tmp_path / "bank-import-identity-indexes.db")
+    run_company_migrations(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_bank_txn_provider_identity"))
+        connection.execute(text(
+            "CREATE INDEX uq_bank_txn_provider_identity "
+            "ON bank_transactions(provider_transaction_id)"
+        ))
+        connection.execute(text("DROP INDEX uq_bank_txn_import_row_identity"))
+
+    repaired = run_company_migrations(engine)
+    assert "index:uq_bank_txn_provider_identity" in repaired
+    assert "index:uq_bank_txn_import_row_identity" in repaired
+    with engine.connect() as connection:
+        assert sqlite_index_matches(
+            connection,
+            "bank_transactions",
+            migrations._BANK_PROVIDER_IDENTITY_INDEX,
+        )
+        assert sqlite_index_matches(
+            connection,
+            "bank_transactions",
+            migrations._BANK_IMPORT_ROW_IDENTITY_INDEX,
+        )
+
+    assert run_company_migrations(engine) == []
+    report = detect_drift(engine, CompanyBase, "bank-import-identity")
+    assert report.is_clean, report.format()
+    engine.dispose()
+
+
+def test_bank_provider_identity_index_repair_fails_closed_on_populated_duplicates(
+    tmp_path,
+):
+    engine = _engine(tmp_path / "bank-provider-identity-duplicates.db")
+    run_company_migrations(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_bank_txn_provider_identity"))
+        connection.execute(text(
+            "INSERT INTO bank_accounts "
+            "(id, name, opening_balance, is_active, created_at) "
+            "VALUES (1, 'Synthetic bank', 0, 1, CURRENT_TIMESTAMP)"
+        ))
+        connection.execute(text(
+            "INSERT INTO bank_transactions "
+            "(id, bank_account_id, direction, amount, occurred_at, gst_amount, "
+            "tax_code, unapplied_amount, provider_namespace, "
+            "provider_transaction_id) VALUES "
+            "(1, 1, 'in', 10, '2026-05-01', 0, 'none', 0, 'provider:cba', 'same-id'), "
+            "(2, 1, 'in', 20, '2026-05-02', 0, 'none', 0, 'provider:cba', 'same-id')"
+        ))
+
+    with pytest.raises(DataRecoveryRequiredError, match="found 1 duplicated key group"):
+        run_company_migrations(engine)
+
+    with engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT id, amount, provider_transaction_id FROM bank_transactions "
+            "ORDER BY id"
+        )).all() == [(1, 10, "same-id"), (2, 20, "same-id")]
+        assert connection.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name='uq_bank_txn_provider_identity'"
+        )).scalar_one_or_none() is None
+    engine.dispose()
+
+
 def _valid_gst_event(**overrides):
     values = {
         "event_type": "agreement",
@@ -1250,6 +1320,18 @@ def test_unrelated_transaction_allocations_remain_mutable_after_baseline(tmp_pat
     with engine.begin() as conn:
         event_id = _start_legacy_baseline(conn)
         _finalize_legacy_baseline(conn, event_id)
+        transaction_before = conn.execute(
+            text(
+                "SELECT id, bank_account_id, direction, amount, occurred_at, dedup_key "
+                "FROM bank_transactions ORDER BY id"
+            )
+        ).all()
+        allocation_versions_before = conn.execute(
+            text(
+                "SELECT id, bank_transaction_id, transaction_version, expected_prior_version "
+                "FROM allocation_batches ORDER BY bank_transaction_id, transaction_version"
+            )
+        ).all()
         conn.execute(
             text(
                 "INSERT INTO invoice_payment_allocations "
@@ -1326,6 +1408,18 @@ def test_legacy_baseline_bindings_and_finalization_survive_bank_rebuild(
     with engine.begin() as conn:
         event_id = _start_legacy_baseline(conn)
         _finalize_legacy_baseline(conn, event_id)
+        transaction_before = conn.execute(
+            text(
+                "SELECT id, bank_account_id, direction, amount, occurred_at, dedup_key "
+                "FROM bank_transactions ORDER BY id"
+            )
+        ).all()
+        allocation_versions_before = conn.execute(
+            text(
+                "SELECT id, bank_transaction_id, transaction_version, expected_prior_version "
+                "FROM allocation_batches ORDER BY bank_transaction_id, transaction_version"
+            )
+        ).all()
         before = conn.execute(
             text(
                 "SELECT b.id, b.baseline_event_id, b.bank_transaction_id, "
@@ -1357,6 +1451,18 @@ def test_legacy_baseline_bindings_and_finalization_survive_bank_rebuild(
             )
         ).one()
         assert after == before
+        assert conn.execute(
+            text(
+                "SELECT id, bank_account_id, direction, amount, occurred_at, dedup_key "
+                "FROM bank_transactions ORDER BY id"
+            )
+        ).all() == transaction_before
+        assert conn.execute(
+            text(
+                "SELECT id, bank_transaction_id, transaction_version, expected_prior_version "
+                "FROM allocation_batches ORDER BY bank_transaction_id, transaction_version"
+            )
+        ).all() == allocation_versions_before
         assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     engine.dispose()
 

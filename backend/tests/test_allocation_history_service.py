@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import csv
+import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
@@ -83,6 +85,54 @@ def _database(path):
             "(111, 11, 'standard', 10, 1), (222, 22, 'standard', 10, 1)"
         ))
     return engine
+
+
+def _bound_import_arguments(engine, rows, *, bank_account_id=1):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Date", "Description", "Payee", "Amount"])
+    for row in rows:
+        amount = Decimal(str(row["amount"]))
+        if row["direction"] == "out":
+            amount = -amount
+        occurred_at = row["occurred_at"]
+        writer.writerow([
+            occurred_at.isoformat() if hasattr(occurred_at, "isoformat") else occurred_at,
+            row.get("memo") or "",
+            row.get("counter_party_name") or "",
+            f"{amount:.2f}",
+        ])
+    content = output.getvalue().encode("utf-8")
+    with Session(engine) as preview_db:
+        preview = bank_import.preview_import(
+            preview_db,
+            bank_account_id=bank_account_id,
+            content=content,
+            filename="synthetic-service-import.csv",
+            gst_registered=True,
+        )
+    decisions = []
+    for preview_row, source_row in zip(preview["rows"], rows, strict=True):
+        decisions.append({
+            "row_key": preview_row["row_key"],
+            "include": True,
+            "account_id": source_row.get("account_id"),
+            "tax_code": source_row.get("tax_code", "standard"),
+            "gst_amount": source_row.get("gst_amount", Decimal("0.00")),
+            "invoice_allocations": source_row.get("invoice_allocations") or [],
+            "unapplied_account_id": source_row.get("unapplied_account_id"),
+        })
+    return {
+        "content": content,
+        "filename": "synthetic-service-import.csv",
+        "bank_format": None,
+        "preview_key": preview["preview_key"],
+        "mapping": preview["mapping"],
+        "import_mode": "new_import",
+        "same_import_instance_id": None,
+        "rows": decisions,
+        "gst_registered": True,
+    }
 
 class _ProjectorReadRows:
     def __init__(self, rows):
@@ -2472,6 +2522,7 @@ def test_startup_wraps_history_backfill_rejection_as_recovery_error(
     from app.db import company as company_db
     from app.db import migrations as migration_module
     from app.db import schema_sync
+    from app.db.errors import DataRecoveryRequiredError as CurrentDataRecoveryRequiredError
     from app.services import chart_of_accounts
 
     monkeypatch.setattr(
@@ -2484,7 +2535,7 @@ def test_startup_wraps_history_backfill_rejection_as_recovery_error(
     monkeypatch.setattr(chart_of_accounts, "seed_default_coa", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(migration_module, "reconcile_system_accounts", lambda *_args, **_kwargs: [])
 
-    with pytest.raises(DataRecoveryRequiredError) as caught:
+    with pytest.raises(CurrentDataRecoveryRequiredError) as caught:
         company_db.init_company_db("synthetic-backfill")
     assert str(caught.value) == (
         "Legacy invoice payment allocations could not be reconciled safely: "
@@ -2526,10 +2577,11 @@ def test_direct_mutation_services_lock_before_relevant_reads(tmp_path):
             )
         )
 
+    empty_import = _bound_import_arguments(engine, [])
     with Session(engine) as session:
         assert_first_statement_is_lock(
             lambda: bank_import.commit_import(
-                session, bank_account_id=1, rows=[], gst_registered=True
+                session, bank_account_id=1, **empty_import
             )
         )
 
@@ -2575,12 +2627,14 @@ def test_immediate_lock_ownership_tracks_root_commit_and_rollback(tmp_path):
         statements.append(statement.strip().upper())
 
     event.listen(engine, "before_cursor_execute", record_statement)
+    empty_import = _bound_import_arguments(engine, [])
     with Session(engine) as session:
+        statements.clear()
         begin_sqlite_immediate(session)
         assert statements.count("BEGIN IMMEDIATE") == 1
 
         bank_import.commit_import(
-            session, bank_account_id=1, rows=[], gst_registered=True
+            session, bank_account_id=1, **empty_import
         )
         assert statements.count("BEGIN IMMEDIATE") == 1
         assert session.in_transaction()
@@ -2715,12 +2769,12 @@ def test_direct_mutation_services_leave_commit_to_caller(tmp_path):
         "invoice_allocations": [],
         "unapplied_account_id": None,
     }
+    import_arguments = _bound_import_arguments(engine, [import_row])
     with Session(engine) as session:
         assert bank_import.commit_import(
             session,
             bank_account_id=1,
-            rows=[import_row],
-            gst_registered=True,
+            **import_arguments,
         ) == {"created": 1, "skipped_duplicates": 0}
         assert session.in_transaction()
         with Session(engine) as observer:
@@ -2793,13 +2847,13 @@ def test_failed_direct_mutations_cannot_commit_partial_work(tmp_path):
             "unapplied_account_id": None,
         },
     ]
+    import_arguments = _bound_import_arguments(engine, import_rows)
     with Session(engine) as session:
         with pytest.raises(ValueError, match="account_id does not reference"):
             bank_import.commit_import(
                 session,
                 bank_account_id=1,
-                rows=import_rows,
-                gst_registered=True,
+                **import_arguments,
             )
         assert not session.in_transaction()
         session.commit()
@@ -2968,6 +3022,20 @@ def test_baseline_capture_serializes_with_allocation_import_and_delete(
     for module in (allocation_history, invoice_payments, bank_accounts, bank_import):
         monkeypatch.setattr(module, "begin_sqlite_immediate", coordinated_begin)
 
+    import_arguments = _bound_import_arguments(engine, [{
+        "occurred_at": date(2026, 10, 2),
+        "direction": "in",
+        "amount": Decimal("3.00"),
+        "dedup_key": "baseline-race-new-import",
+        "account_id": None,
+        "tax_code": "none",
+        "gst_amount": Decimal("0.00"),
+        "memo": "new concurrent import",
+        "counter_party_name": None,
+        "invoice_allocations": [],
+        "unapplied_account_id": None,
+    }])
+
     def capture():
         with Session(engine) as session:
             session.info["allocation_race_label"] = "baseline"
@@ -3000,20 +3068,7 @@ def test_baseline_capture_serializes_with_allocation_import_and_delete(
                 result = bank_import.commit_import(
                     session,
                     bank_account_id=1,
-                    rows=[{
-                        "occurred_at": date(2026, 10, 2),
-                        "direction": "in",
-                        "amount": Decimal("3.00"),
-                        "dedup_key": "baseline-race-new-import",
-                        "account_id": None,
-                        "tax_code": "none",
-                        "gst_amount": Decimal("0.00"),
-                        "memo": "new concurrent import",
-                        "counter_party_name": None,
-                        "invoice_allocations": [],
-                        "unapplied_account_id": None,
-                    }],
-                    gst_registered=True,
+                    **import_arguments,
                 )
                 session.commit()
                 return result

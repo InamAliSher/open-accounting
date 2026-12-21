@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import shutil
+import io
+import json
 import sys
 from datetime import date, datetime
 from decimal import Decimal
@@ -661,16 +663,30 @@ def test_reconciliation_and_import_paths_require_and_apply_allocations(client, a
     assert client.get(f"/api/v1/invoices/{invoice['id']}", headers=HEAD).json()["status"] == "paid"
 
     second = _posted_invoice(client, accounts, number="ALLOC-IMPORT")
+    statement = (
+        "Date,Description,Credit\n"
+        "2026-05-21,ALLOC-IMPORT,110.00\n"
+    ).encode("utf-8")
+    preview_response = client.post(
+        f"/api/v1/bank-accounts/{bank['id']}/import/preview",
+        headers=HEAD,
+        files={"file": ("allocation.csv", io.BytesIO(statement), "text/csv")},
+    )
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
+    row = preview["rows"][0]
     imported = client.post(
         f"/api/v1/bank-accounts/{bank['id']}/import/commit",
         headers=HEAD,
-        json={
+        files={"file": ("allocation.csv", io.BytesIO(statement), "text/csv")},
+        data={"payload_json": json.dumps({
+            "preview_key": preview["preview_key"],
+            "mapping": preview["mapping"],
+            "import_mode": "new_import",
             "rows": [
                 {
-                    "occurred_at": "2026-05-21",
-                    "direction": "in",
-                    "amount": "110.00",
-                    "memo": "ALLOC-IMPORT",
+                    "row_key": row["row_key"],
+                    "include": True,
                     "account_id": accounts["1100"]["id"],
                     "tax_code": "standard",
                     "gst_amount": "10.00",
@@ -679,7 +695,7 @@ def test_reconciliation_and_import_paths_require_and_apply_allocations(client, a
                     ],
                 }
             ]
-        },
+        })},
     )
     assert imported.status_code == 200, imported.text
     assert imported.json()["created"] == 1
