@@ -7,6 +7,8 @@ payments, etc. without an invoice round-trip.
 
 from __future__ import annotations
 
+from datetime import date
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -17,6 +19,8 @@ from fastapi import (
     Query,
     UploadFile,
 )
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from ...db.company import (
@@ -365,6 +369,8 @@ async def import_preview(
             filename=file.filename or "upload.csv",
             bank_format=bank_format,
             gst_registered=company.gst_registered,
+            company_id=company.id,
+            company_generation=company.generation_id,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -374,31 +380,82 @@ async def import_preview(
     "/{bank_account_id}/import/commit",
     response_model=BankImportCommitOut,
 )
-def import_commit(
+async def import_commit(
     bank_account_id: PathId,
-    payload: BankImportCommitIn,
+    file: UploadFile = File(...),
+    payload_json: str = Form(...),
+    bank_format: str | None = Form(default=None),
     company: Company = Depends(get_current_company),
     db: Session = Depends(get_company_db),
 ):
-    for row in payload.rows:
-        _require_open_period(
-            company,
-            row.occurred_at,
-            operation="import a bank transaction",
-        )
+    content = await _read_import_upload_capped(file)
+    if not content:
+        raise HTTPException(400, "Empty file")
+    try:
+        payload = BankImportCommitIn.model_validate_json(payload_json)
+    except ValidationError as exc:
+        raise HTTPException(422, "Invalid import decision payload") from exc
     _begin_bank_mutation(db)
     try:
+        preview = bank_import_svc.preview_import(
+            db,
+            bank_account_id=bank_account_id,
+            content=content,
+            filename=file.filename or "upload.csv",
+            bank_format=bank_format,
+            mapping=payload.mapping,
+            gst_registered=company.gst_registered,
+            company_id=company.id,
+            company_generation=company.generation_id,
+        )
+        if preview["preview_key"] != payload.preview_key:
+            raise bank_import_svc.BankImportPreviewConflictError(
+                "The uploaded file, mapping, company, or transaction state changed after preview"
+            )
+        decisions = {row.row_key: row for row in payload.rows}
+        if decisions.keys() != {row["row_key"] for row in preview["rows"]}:
+            raise ValueError("Commit decisions do not match the previewed row identities")
+        preview_by_key = {row["row_key"]: row for row in preview["rows"]}
+        for decision in payload.rows:
+            row = preview_by_key[decision.row_key]
+            if decision.include and row.get("ok"):
+                _require_open_period(
+                    company,
+                    date.fromisoformat(row["parsed"]["occurred_at"]),
+                    operation="import a bank transaction",
+                )
         result = bank_import_svc.commit_import(
             db,
             bank_account_id=bank_account_id,
+            content=content,
+            filename=file.filename or "upload.csv",
+            bank_format=bank_format,
+            preview_key=payload.preview_key,
+            mapping=payload.mapping,
+            import_mode=payload.import_mode,
+            same_import_instance_id=payload.same_import_instance_id,
             rows=[r.model_dump() for r in payload.rows],
             gst_registered=company.gst_registered,
+            company_id=company.id,
+            company_generation=company.generation_id,
         )
         db.commit()
         return result
     except AllocationHistoryConflict as exc:
         db.rollback()
         raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+    except bank_import_svc.BankImportPreviewConflictError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as e:
         db.rollback()
         raise HTTPException(400, str(e)) from e
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(
+            409,
+            "Import identity changed concurrently; preview the statement again",
+        ) from e
+    except HTTPException:
+        db.rollback()
+        raise

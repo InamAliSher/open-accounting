@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -67,11 +68,91 @@ def accounts(client):
 # ---------------------------------------------------------------------------
 
 
-def _upload(client, bank_id, csv_text: str, *, filename: str = "stmt.csv"):
+def _upload(
+    client,
+    bank_id,
+    csv_text: str,
+    *,
+    filename: str = "stmt.csv",
+    bank_format: str | None = None,
+):
     return client.post(
         f"/api/v1/bank-accounts/{bank_id}/import/preview",
         headers=HEAD,
         files={"file": (filename, io.BytesIO(csv_text.encode("utf-8")), "text/csv")},
+        data={"bank_format": bank_format} if bank_format else None,
+    )
+
+
+def _commit_preview(
+    client,
+    bank_id: int,
+    csv_text: str | bytes,
+    *,
+    preview: dict | None = None,
+    include_rows: set[str] | None = None,
+    decision_overrides: dict[str, dict] | None = None,
+    import_mode: str = "new_import",
+    same_import_instance_id: str | None = None,
+    filename: str = "stmt.csv",
+    bank_format: str | None = None,
+):
+    selected_bank_format = bank_format or (
+        "auto" if filename.lower().endswith(".pdf") else None
+    )
+    if preview is None:
+        content = csv_text if isinstance(csv_text, bytes) else csv_text.encode("utf-8")
+        response = client.post(
+            f"/api/v1/bank-accounts/{bank_id}/import/preview",
+            headers=HEAD,
+            files={"file": (filename, io.BytesIO(content), "application/octet-stream")},
+            data={"bank_format": selected_bank_format} if selected_bank_format else None,
+        )
+        assert response.status_code == 200, response.text
+        preview = response.json()
+    content = csv_text if isinstance(csv_text, bytes) else csv_text.encode("utf-8")
+    if preview["statement_review_required"] and import_mode == "new_import":
+        if len(preview["existing_import_instances"]) == 1:
+            import_mode = "same_import"
+            same_import_instance_id = preview["existing_import_instances"][0]
+    decision_overrides = decision_overrides or {}
+    decisions = []
+    for row in preview["rows"]:
+        include = (
+            row["ok"] and not row.get("is_duplicate") and not row.get("review_blocked")
+            if include_rows is None
+            else row["row_key"] in include_rows
+        )
+        decisions.append({
+            "row_key": row["row_key"],
+            "include": include,
+            "account_id": None,
+            "tax_code": "none",
+            "gst_amount": "0.00",
+            "invoice_allocations": [],
+            **decision_overrides.get(row["row_key"], {}),
+        })
+    payload = {
+        "preview_key": preview["preview_key"],
+        "mapping": preview["mapping"],
+        "import_mode": import_mode,
+        "same_import_instance_id": same_import_instance_id,
+        "rows": decisions,
+    }
+    return client.post(
+        f"/api/v1/bank-accounts/{bank_id}/import/commit",
+        headers=HEAD,
+        files={
+            "file": (
+                filename,
+                io.BytesIO(content),
+                "application/pdf" if filename.lower().endswith(".pdf") else "text/csv",
+            )
+        },
+        data={
+            "payload_json": json.dumps(payload),
+            **({"bank_format": selected_bank_format} if selected_bank_format else {}),
+        },
     )
 
 
@@ -100,6 +181,202 @@ def test_preview_separate_debit_credit_columns(client, biz_bank):
     # legitimately match the salary/wages heuristic.)
     assert rows[0]["is_duplicate"] is False
     assert rows[0]["suggested_account_id"] is None
+
+
+def test_preview_exposes_provider_transaction_identity(client, biz_bank):
+    csv = (
+        "Date,Description,Transaction ID,Credit\n"
+        "2026-05-01,Provider receipt,provider-123,25.00\n"
+    )
+    response = _upload(client, biz_bank["id"], csv)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["rows"][0]["parsed"]["provider_transaction_id"] == "provider-123"
+    assert len(body["rows"][0]["row_key"]) == 64
+    assert body["preview_key"]
+    assert body["rows"][0]["review_reason"] == "provider_namespace_required"
+
+
+def test_provider_ids_require_explicit_source_namespace(client, biz_bank):
+    csv = (
+        "Date,Description,Transaction ID,Credit\n"
+        "2026-05-01,Provider receipt,provider-namespace-check,25.00\n"
+    )
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    assert row["provider_namespace"] is None
+    assert row["review_blocked"] is True
+
+    response = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=preview,
+        include_rows={row["row_key"]},
+    )
+    assert response.status_code == 400, response.text
+    assert "select a bank/provider source" in response.json()["detail"]
+    assert client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json() == []
+
+
+def test_provider_id_duplicate_and_conflict(client, biz_bank):
+    original = (
+        "Date,Description,Transaction ID,Credit\n"
+        "2026-05-01,Provider receipt,provider-123,25.00\n"
+    )
+    preview = _upload(
+        client, biz_bank["id"], original, bank_format="cba"
+    ).json()
+    first = _commit_preview(
+        client, biz_bank["id"], original, preview=preview, bank_format="cba"
+    )
+    assert first.status_code == 200, first.text
+    assert first.json() == {"created": 1, "skipped_duplicates": 0}
+
+    duplicate_preview = _upload(
+        client, biz_bank["id"], original, bank_format="cba"
+    ).json()
+    assert duplicate_preview["rows"][0]["is_duplicate"] is True
+    duplicate = _commit_preview(
+        client,
+        biz_bank["id"],
+        original,
+        preview=duplicate_preview,
+        bank_format="cba",
+    )
+    assert duplicate.status_code == 200, duplicate.text
+    assert duplicate.json() == {"created": 0, "skipped_duplicates": 1}
+
+    changed = (
+        "Date,Description,Transaction ID,Credit\n"
+        "2026-05-01,Conflicting provider receipt,provider-123,26.00\n"
+    )
+    conflict_preview = _upload(
+        client, biz_bank["id"], changed, bank_format="cba"
+    ).json()
+    conflict_row = conflict_preview["rows"][0]
+    assert conflict_row["review_blocked"] is True
+    conflict = _commit_preview(
+        client,
+        biz_bank["id"],
+        changed,
+        preview=conflict_preview,
+        include_rows={conflict_row["row_key"]},
+        bank_format="cba",
+    )
+    assert conflict.status_code == 400, conflict.text
+    assert "provider transaction ID conflicts" in conflict.json()["detail"]
+    assert len(client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json()) == 1
+
+
+def test_same_provider_id_in_distinct_namespaces_is_independent(client, biz_bank):
+    csv = (
+        "Date,Description,Transaction ID,Credit\n"
+        "2026-05-02,Provider receipt,shared-123,25.00\n"
+    )
+    for source in ("cba", "nab"):
+        preview = _upload(
+            client, biz_bank["id"], csv, bank_format=source
+        ).json()
+        assert preview["rows"][0]["is_duplicate"] is False
+        response = _commit_preview(
+            client, biz_bank["id"], csv, preview=preview, bank_format=source
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["created"] == 1
+    transactions = client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json()
+    assert len(transactions) == 2
+    assert len({transaction["id"] for transaction in transactions}) == 2
+
+
+def test_no_id_independent_instances_require_unambiguous_replay_selection(
+    client, biz_bank,
+):
+    csv = "Date,Description,Credit\n2026-05-03,Repeated statement,40.00\n"
+    first = _commit_preview(client, biz_bank["id"], csv)
+    assert first.status_code == 200, first.text
+
+    second_preview = _upload(client, biz_bank["id"], csv).json()
+    assert second_preview["statement_review_required"] is True
+    assert len(second_preview["existing_import_instances"]) == 1
+    second = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=second_preview,
+        import_mode="independent_import",
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["created"] == 1
+
+    third_preview = _upload(client, biz_bank["id"], csv).json()
+    instances = third_preview["existing_import_instances"]
+    assert third_preview["statement_review_required"] is True
+    assert len(instances) == 2
+    ambiguous = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=third_preview,
+        import_mode="same_import",
+    )
+    assert ambiguous.status_code == 400, ambiguous.text
+    assert "Select an existing import instance" in ambiguous.json()["detail"]
+
+    replay = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=third_preview,
+        include_rows=set(),
+        import_mode="same_import",
+        same_import_instance_id=instances[1],
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == {"created": 0, "skipped_duplicates": 1}
+    transactions = client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json()
+    assert len(transactions) == 2
+
+
+def test_preview_bound_commit_rejects_changed_statement(client, biz_bank):
+    preview_csv = "Date,Description,Credit\n2026-05-04,Preview source,10.00\n"
+    changed_csv = "Date,Description,Credit\n2026-05-04,Changed source,10.00\n"
+    preview = _upload(client, biz_bank["id"], preview_csv).json()
+    response = _commit_preview(
+        client, biz_bank["id"], changed_csv, preview=preview
+    )
+    assert response.status_code == 409, response.text
+    assert "changed after preview" in response.json()["detail"]
+    assert client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json() == []
+
+
+def test_import_sqlite_lock_contention_maps_to_http_409(
+    client, biz_bank, monkeypatch
+):
+    from app.api.v1 import bank_accounts as bank_accounts_api
+    from app.db.company import SQLiteImmediateLockError
+
+    csv = "Date,Description,Credit\n2026-05-05,Lock contention,12.00\n"
+    preview = _upload(client, biz_bank["id"], csv).json()
+
+    def fail_to_lock(_db):
+        raise SQLiteImmediateLockError("The database is busy; retry the operation.")
+
+    monkeypatch.setattr(bank_accounts_api, "begin_sqlite_immediate", fail_to_lock)
+    response = _commit_preview(client, biz_bank["id"], csv, preview=preview)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "The database is busy; retry the operation."
 
 
 def test_preview_debit_amount_credit_amount_headers_keep_direction(client, biz_bank):
@@ -185,60 +462,34 @@ def test_preview_zero_amount_row_has_specific_issue(client, biz_bank):
 
 def test_dedup_marks_existing(client, biz_bank):
     csv = "Date,Description,Credit\n2026-05-01,Salary,5000.00\n"
-    # First import: commit it.
-    r = _upload(client, biz_bank["id"], csv)
-    rows = r.json()["rows"]
-    commit = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [
-            {
-                "occurred_at": rows[0]["parsed"]["occurred_at"],
-                "direction": rows[0]["parsed"]["direction"],
-                "amount": rows[0]["parsed"]["amount"],
-                "dedup_key": rows[0]["dedup_key"],
-                "memo": rows[0]["parsed"]["memo"],
-            }
-        ]},
-    )
+    preview = _upload(client, biz_bank["id"], csv).json()
+    commit = _commit_preview(client, biz_bank["id"], csv, preview=preview)
     assert commit.status_code == 200, commit.text
     assert commit.json() == {"created": 1, "skipped_duplicates": 0}
 
-    # Re-preview the same CSV → should mark as duplicate.
+    # Re-preview requires an explicit same-import decision for a no-ID source.
     r2 = _upload(client, biz_bank["id"], csv)
-    assert r2.json()["rows"][0]["is_duplicate"] is True
+    assert r2.json()["statement_review_required"] is True
+    assert r2.json()["rows"][0]["requires_review"] is True
 
-    # And committing it should skip.
-    rows2 = r2.json()["rows"]
-    commit2 = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [
-            {
-                "occurred_at": rows2[0]["parsed"]["occurred_at"],
-                "direction": rows2[0]["parsed"]["direction"],
-                "amount": rows2[0]["parsed"]["amount"],
-                "dedup_key": rows2[0]["dedup_key"],
-                "memo": rows2[0]["parsed"]["memo"],
-            }
-        ]},
+    # Selecting the existing instance replays it without mutating cash.
+    commit2 = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=r2.json(),
+        include_rows=set(),
+        import_mode="same_import",
+        same_import_instance_id=r2.json()["existing_import_instances"][0],
     )
+    assert commit2.status_code == 200, commit2.text
     assert commit2.json() == {"created": 0, "skipped_duplicates": 1}
 
 
 def test_duplicate_import_with_history_is_read_only(client, biz_bank):
-    row = {
-        "occurred_at": "2026-07-01",
-        "direction": "in",
-        "amount": "125.00",
-        "dedup_key": "history-replay-key",
-        "memo": "History replay receipt",
-    }
-    first = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [row]},
-    )
+    csv = "Date,Description,Credit\n2026-07-01,History replay receipt,125.00\n"
+    first_preview = _upload(client, biz_bank["id"], csv).json()
+    first = _commit_preview(client, biz_bank["id"], csv, preview=first_preview)
     assert first.status_code == 200, first.text
     assert first.json() == {"created": 1, "skipped_duplicates": 0}
 
@@ -251,6 +502,22 @@ def test_duplicate_import_with_history_is_read_only(client, biz_bank):
     from app.db.company import company_session
 
     with company_session("tc") as db:
+        transaction_identity_before = db.execute(
+            text(
+                "SELECT id, dedup_key, provider_namespace, provider_transaction_id, "
+                "import_statement_key, import_instance_id, import_row_key "
+                "FROM bank_transactions WHERE id=:transaction_id"
+            ),
+            {"transaction_id": transaction_id},
+        ).one()
+        allocation_versions_before = db.execute(
+            text(
+                "SELECT id, transaction_version, expected_prior_version "
+                "FROM allocation_batches WHERE bank_transaction_id=:transaction_id "
+                "ORDER BY transaction_version"
+            ),
+            {"transaction_id": transaction_id},
+        ).all()
         db.execute(
             text(
                 "INSERT INTO allocation_history_events "
@@ -261,10 +528,15 @@ def test_duplicate_import_with_history_is_read_only(client, biz_bank):
         )
         db.commit()
 
-    replay = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [row]},
+    replay_preview = _upload(client, biz_bank["id"], csv).json()
+    replay = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=replay_preview,
+        include_rows=set(),
+        import_mode="same_import",
+        same_import_instance_id=replay_preview["existing_import_instances"][0],
     )
     assert replay.status_code == 200, replay.text
     assert replay.json() == {"created": 0, "skipped_duplicates": 1}
@@ -272,6 +544,30 @@ def test_duplicate_import_with_history_is_read_only(client, biz_bank):
     assert client.get("/api/v1/bank-accounts", headers=HEAD).json()[0][
         "current_balance"
     ] == cash_before
+    with company_session("tc") as db:
+        assert db.execute(
+            text(
+                "SELECT id, dedup_key, provider_namespace, provider_transaction_id, "
+                "import_statement_key, import_instance_id, import_row_key "
+                "FROM bank_transactions WHERE id=:transaction_id"
+            ),
+            {"transaction_id": transaction_id},
+        ).one() == transaction_identity_before
+        assert db.execute(
+            text(
+                "SELECT id, transaction_version, expected_prior_version "
+                "FROM allocation_batches WHERE bank_transaction_id=:transaction_id "
+                "ORDER BY transaction_version"
+            ),
+            {"transaction_id": transaction_id},
+        ).all() == allocation_versions_before
+        assert db.execute(
+            text(
+                "SELECT COUNT(*) FROM allocation_history_events "
+                "WHERE bank_transaction_id=:transaction_id"
+            ),
+            {"transaction_id": transaction_id},
+        ).scalar_one() == 1
 
 
 def test_multi_row_import_rolls_back_on_history_conflict(
@@ -304,28 +600,13 @@ def test_multi_row_import_rolls_back_on_history_conflict(
     cash_before = client.get("/api/v1/bank-accounts", headers=HEAD).json()[0][
         "current_balance"
     ]
-    response = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": "2026-07-02",
-                    "direction": "in",
-                    "amount": "25.00",
-                    "dedup_key": "batch-first",
-                    "memo": "Batch first row",
-                },
-                {
-                    "occurred_at": "2026-07-03",
-                    "direction": "out",
-                    "amount": "15.00",
-                    "dedup_key": "batch-second",
-                    "memo": "Batch second row",
-                },
-            ]
-        },
+    csv = (
+        "Date,Description,Credit,Debit\n"
+        "2026-07-02,Batch first row,25.00,\n"
+        "2026-07-03,Batch second row,,15.00\n"
     )
+    preview = _upload(client, biz_bank["id"], csv).json()
+    response = _commit_preview(client, biz_bank["id"], csv, preview=preview)
     assert call_count == 2
     assert response.status_code == 409, response.text
     assert response.json()["detail"] == (
@@ -367,15 +648,16 @@ def test_dedup_flags_row_matching_manual_transaction(client, biz_bank):
 
     csv = (
         "Date,Description,Credit,Payee\n"
-        # Same amount/date/direction; payee matches the manual memo → duplicate.
+        # Same amount/date/direction; the matching memo needs an explicit review.
         "2026-07-01,Invoice payment received,5000.00,Acme Client Payment\n"
-        # Same amount/date/direction but no text overlap → NOT a duplicate.
+        # Same amount/date/direction but no text overlap → not a candidate duplicate.
         "2026-07-01,Totally different deposit,5000.00,Someone Else\n"
     )
     r2 = _upload(client, biz_bank["id"], csv)
     assert r2.status_code == 200, r2.text
     rows = r2.json()["rows"]
-    assert rows[0]["is_duplicate"] is True, rows[0]
+    assert rows[0]["requires_review"] is True, rows[0]
+    assert rows[0]["is_duplicate"] is False, rows[0]
     assert rows[1]["is_duplicate"] is False, rows[1]
 
 
@@ -424,9 +706,7 @@ def test_ambiguous_debit_and_credit_row_flagged(client, biz_bank):
 
 
 def test_intra_file_duplicate_rows_flagged(client, biz_bank):
-    """Two identical rows in the SAME file: the second is flagged duplicate so
-    the preview count matches what commit will actually create (commit skips
-    the second)."""
+    """Repeated identical statement rows retain separate row identities."""
     csv = (
         "Date,Description,Credit\n"
         "2026-05-01,Salary,5000.00\n"
@@ -434,16 +714,17 @@ def test_intra_file_duplicate_rows_flagged(client, biz_bank):
     )
     r = _upload(client, biz_bank["id"], csv)
     assert r.status_code == 200, r.text
-    rows = r.json()["rows"]
+    preview = r.json()
+    rows = preview["rows"]
     assert rows[0]["is_duplicate"] is False, rows[0]
-    assert rows[1]["is_duplicate"] is True, rows[1]
+    assert rows[1]["is_duplicate"] is False, rows[1]
+    assert rows[0]["row_key"] != rows[1]["row_key"]
+    commit = _commit_preview(client, biz_bank["id"], csv, preview=preview)
+    assert commit.status_code == 200, commit.text
+    assert commit.json() == {"created": 2, "skipped_duplicates": 0}
 
 
-def test_commit_skips_row_duplicating_existing_manual_transaction(client, biz_bank):
-    """Server-side: a committed row that fingerprint-duplicates an existing
-    MANUAL transaction (no dedup_key) is skipped, not created — even if the
-    caller submits it. Guards against double-counting when the UI's default
-    unchecking is bypassed."""
+def test_manual_transaction_match_requires_explicit_review(client, biz_bank):
     m = client.post(
         f"/api/v1/bank-accounts/{biz_bank['id']}/transactions",
         headers=manual_transaction_headers(HEAD),
@@ -457,24 +738,13 @@ def test_commit_skips_row_duplicating_existing_manual_transaction(client, biz_ba
     )
     assert m.status_code == 201, m.text
 
-    commit = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": "2026-07-01",
-                    "direction": "in",
-                    "amount": "5000.00",
-                    "dedup_key": "a_key_not_in_the_db",
-                    "memo": "Invoice payment received",
-                    "counter_party_name": "Acme Client Payment",
-                }
-            ]
-        },
+    csv = (
+        "Date,Description,Credit,Payee\n"
+        "2026-07-01,Invoice payment received,5000.00,Acme Client Payment\n"
     )
-    assert commit.status_code == 200, commit.text
-    assert commit.json() == {"created": 0, "skipped_duplicates": 1}
+    preview = _upload(client, biz_bank["id"], csv).json()
+    assert preview["rows"][0]["requires_review"] is True
+    assert preview["rows"][0]["is_duplicate"] is False
 
 
 def test_commit_imports_two_distinct_same_day_same_payee_payments(client, biz_bank):
@@ -482,30 +752,12 @@ def test_commit_imports_two_distinct_same_day_same_payee_payments(client, biz_ba
     DIFFERENT invoices (different memos -> different dedup_keys) must BOTH be
     created. The commit-side fingerprint skip only guards against rows already
     on the account, never against another row inside the same payload."""
-    commit = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": "2026-07-01",
-                    "direction": "in",
-                    "amount": "100.00",
-                    "dedup_key": "key_invoice_123",
-                    "memo": "Invoice 123",
-                    "counter_party_name": "Acme Pty Ltd",
-                },
-                {
-                    "occurred_at": "2026-07-01",
-                    "direction": "in",
-                    "amount": "100.00",
-                    "dedup_key": "key_invoice_456",
-                    "memo": "Invoice 456",
-                    "counter_party_name": "Acme Pty Ltd",
-                },
-            ]
-        },
+    csv = (
+        "Date,Description,Credit,Payee\n"
+        "2026-07-01,Invoice 123,100.00,Acme Pty Ltd\n"
+        "2026-07-01,Invoice 456,100.00,Acme Pty Ltd\n"
     )
+    commit = _commit_preview(client, biz_bank["id"], csv)
     assert commit.status_code == 200, commit.text
     assert commit.json() == {"created": 2, "skipped_duplicates": 0}
 
@@ -561,21 +813,9 @@ def test_pdf_statement_preview_and_commit(client, biz_bank):
     dirs = {row["parsed"]["direction"] for row in rows}
     assert dirs == {"in", "out"}
 
-    commit = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": row["parsed"]["occurred_at"],
-                    "direction": row["parsed"]["direction"],
-                    "amount": row["parsed"]["amount"],
-                    "dedup_key": row["dedup_key"],
-                    "memo": row["parsed"]["memo"],
-                }
-                for row in rows
-            ]
-        },
+    commit = _commit_preview(
+        client, biz_bank["id"], pdf, preview=r.json(),
+        filename="statement.pdf", bank_format="auto",
     )
     assert commit.status_code == 200, commit.text
     assert commit.json()["created"] == 2
@@ -591,210 +831,124 @@ def test_dedup_unique_index_exists_and_reimport_skips(client, biz_bank):
     index_by_name = {row[1]: row for row in indexes}
     assert "uq_bank_txn_dedup" in index_by_name
     assert index_by_name["uq_bank_txn_dedup"][2] == 1
+    assert index_by_name["uq_bank_txn_provider_identity"][2] == 1
+    assert index_by_name["uq_bank_txn_import_row_identity"][2] == 1
 
     csv = "Date,Description,Credit\n2026-05-01,Salary,5000.00\n"
-    r = _upload(client, biz_bank["id"], csv)
-    assert r.status_code == 200, r.text
-    row = r.json()["rows"][0]
-
-    payload = {
-        "rows": [
-            {
-                "occurred_at": row["parsed"]["occurred_at"],
-                "direction": row["parsed"]["direction"],
-                "amount": row["parsed"]["amount"],
-                "dedup_key": row["dedup_key"],
-                "memo": row["parsed"]["memo"],
-            }
-        ]
-    }
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json=payload,
-    )
-    assert r.status_code == 200, r.text
-    assert r.json() == {"created": 1, "skipped_duplicates": 0}
-
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json=payload,
-    )
-    assert r.status_code == 200, r.text
-    assert r.json() == {"created": 0, "skipped_duplicates": 1}
+    first_preview = _upload(client, biz_bank["id"], csv).json()
+    first = _commit_preview(client, biz_bank["id"], csv, preview=first_preview)
+    assert first.status_code == 200, first.text
+    assert first.json() == {"created": 1, "skipped_duplicates": 0}
+    second_preview = _upload(client, biz_bank["id"], csv).json()
+    second = _commit_preview(client, biz_bank["id"], csv, preview=second_preview)
+    assert second.status_code == 200, second.text
+    assert second.json() == {"created": 0, "skipped_duplicates": 1}
 
 
-def test_commit_ignores_empty_and_forged_client_dedup_keys(client, biz_bank):
-    base = {
-        "occurred_at": "2026-05-20",
-        "direction": "in",
-        "amount": "321.00",
-        "memo": "Server owned dedup marker",
-        "counter_party_name": "Canonical Client",
-    }
+def test_unbound_transaction_payload_is_rejected(client, biz_bank):
     response = client.post(
         f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
         headers=HEAD,
-        json={
-            "rows": [
-                {**base, "dedup_key": ""},
-                {**base, "dedup_key": "f" * 64},
-            ]
-        },
+        json={"rows": [{"occurred_at": "2026-05-20", "amount": "321.00"}]},
     )
-    assert response.status_code == 200, response.text
-    assert response.json() == {"created": 1, "skipped_duplicates": 1}
-
-    from app.db.company import company_session
-    from app.models.company import BankTransaction
-
-    with company_session("tc") as db:
-        stored = (
-            db.query(BankTransaction)
-            .filter(BankTransaction.memo == base["memo"])
-            .one()
-        )
-        assert stored.dedup_key
-        assert len(stored.dedup_key) == 64
-        assert stored.dedup_key != "f" * 64
-
-    retry = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [{**base, "dedup_key": "retry-forgery"}]},
-    )
-    assert retry.status_code == 200, retry.text
-    assert retry.json() == {"created": 0, "skipped_duplicates": 1}
+    assert response.status_code == 422, response.text
+    assert client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json() == []
 
 
 def test_commit_canonical_key_includes_counterparty(client, biz_bank):
-    common = {
-        "occurred_at": "2026-05-21",
-        "direction": "in",
-        "amount": "87.00",
-        "memo": "Settlement",
-        # Deliberately identical forged values: server identity must win.
-        "dedup_key": "same-client-key",
-    }
-    payload = {
-        "rows": [
-            {**common, "counter_party_name": "Customer Alpha"},
-            {**common, "counter_party_name": "Customer Beta"},
-        ]
-    }
-    first = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json=payload,
+    csv = (
+        "Date,Description,Credit,Payee\n"
+        "2026-05-21,Settlement,87.00,Customer Alpha\n"
+        "2026-05-21,Settlement,87.00,Customer Beta\n"
     )
+    first = _commit_preview(client, biz_bank["id"], csv)
     assert first.status_code == 200, first.text
     assert first.json() == {"created": 2, "skipped_duplicates": 0}
 
-    retry = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json=payload,
-    )
+    retry_preview = _upload(client, biz_bank["id"], csv).json()
+    retry = _commit_preview(client, biz_bank["id"], csv, preview=retry_preview)
     assert retry.status_code == 200, retry.text
     assert retry.json() == {"created": 0, "skipped_duplicates": 2}
 
 
 def test_concurrent_commit_of_same_canonical_row_writes_once(client, biz_bank):
-    base = {
-        "occurred_at": "2026-05-22",
-        "direction": "out",
-        "amount": "42.50",
-        "memo": "Concurrent canonical marker",
-        "counter_party_name": "One Supplier",
-    }
+    csv = "Date,Description,Debit,Payee\n2026-05-22,Concurrent canonical marker,42.50,One Supplier\n"
+    preview = _upload(client, biz_bank["id"], csv).json()
 
-    def submit(dedup_key: str):
-        return client.post(
-            f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-            headers=HEAD,
-            json={"rows": [{**base, "dedup_key": dedup_key}]},
-        )
+    def submit():
+        return _commit_preview(client, biz_bank["id"], csv, preview=preview)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(submit, ("", "forged-concurrent-key")))
+        responses = list(pool.map(lambda _index: submit(), range(2)))
 
-    assert [response.status_code for response in responses] == [200, 200], [
+    assert sorted(response.status_code for response in responses) == [200, 409], [
         response.text for response in responses
     ]
-    assert sorted(response.json()["created"] for response in responses) == [0, 1]
-    assert sorted(
-        response.json()["skipped_duplicates"] for response in responses
-    ) == [0, 1]
+    assert sum(
+        response.json()["created"]
+        for response in responses
+        if response.status_code == 200
+    ) == 1
 
     listed = client.get(
         f"/api/v1/bank-accounts/{biz_bank['id']}/transactions",
         headers=HEAD,
     ).json()
-    assert sum(txn["memo"] == base["memo"] for txn in listed) == 1
+    assert sum(txn["memo"] == "Concurrent canonical marker" for txn in listed) == 1
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("amount", "not-a-number"),
-        ("amount", "0"),
-        ("amount", "-1.00"),
-        ("amount", "1.001"),
-        ("amount", "100000000000000.00"),
-        ("gst_amount", "-0.01"),
-        ("gst_amount", "1.001"),
-        ("occurred_at", "not-a-date"),
-        ("occurred_at", "1999-06-30"),
-    ],
-)
-def test_commit_schema_rejects_bad_money_and_dates_without_500_or_row_echo(
-    client, biz_bank, field, value,
-):
-    row = {
-        "occurred_at": "2026-05-23",
-        "direction": "in",
-        "amount": "10.00",
-        "gst_amount": "0.00",
-        "memo": "SECRET-MEMO-MUST-NOT-ECHO",
-        "counter_party_name": "SECRET-COUNTERPARTY-MUST-NOT-ECHO",
-        field: value,
-    }
+def test_preview_bound_commit_rejects_unbound_financial_payload(client, biz_bank):
     response = client.post(
         f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
         headers=HEAD,
-        json={"rows": [row]},
+        json={"rows": [{"occurred_at": "2026-05-23", "amount": "10.00"}]},
     )
     assert response.status_code == 422, response.text
-    assert "SECRET-MEMO-MUST-NOT-ECHO" not in response.text
-    assert "SECRET-COUNTERPARTY-MUST-NOT-ECHO" not in response.text
+
+
+def test_commit_rejects_sub_cent_statement_amount_without_mutation(client, biz_bank):
+    csv = "Date,Description,Credit\n2026-05-23,Sub-cent amount,1.001\n"
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    assert row["ok"] is False
+    assert row["issue"] == "Bank statement amounts must be exact to the cent"
+    response = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=preview,
+        decision_overrides={row["row_key"]: {"include": True}},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Row 1: invalid preview rows cannot be included"
+    assert client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json() == []
 
 
 def test_commit_business_error_contains_only_row_index_and_field_reason(
     client, biz_bank,
 ):
-    response = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": "2026-05-24",
-                    "direction": "in",
-                    "amount": "10.00",
-                    "gst_amount": "11.00",
-                    "memo": "SECRET-BUSINESS-ERROR-MEMO",
-                    "counter_party_name": "SECRET-BUSINESS-ERROR-PARTY",
-                }
-            ]
-        },
+    csv = "Date,Description,Credit\n2026-05-24,SECRET-BUSINESS-ERROR-MEMO,10.00\n"
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    response = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=preview,
+        decision_overrides={row["row_key"]: {
+            "tax_code": "standard",
+            "gst_amount": "11.00",
+        }},
     )
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == (
         "Row 1: gst_amount must not exceed amount"
     )
     assert "SECRET-BUSINESS-ERROR-MEMO" not in response.text
-    assert "SECRET-BUSINESS-ERROR-PARTY" not in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -1047,21 +1201,16 @@ def test_direction_unsafe_rule_is_ignored_before_bas(client, accounts, biz_bank)
     assert row["suggested_gst_amount"] == "100.00"
     assert row["suggestion_source"] == "heuristic"
 
-    payload_row = {
-        "occurred_at": row["parsed"]["occurred_at"],
-        "direction": row["parsed"]["direction"],
-        "amount": row["parsed"]["amount"],
-        "dedup_key": row["dedup_key"],
-        "memo": row["parsed"]["memo"],
-        "counter_party_name": row["parsed"]["counter_party_name"],
-        "account_id": row["suggested_account_id"],
-        "tax_code": row["suggested_tax_code"],
-        "gst_amount": row["suggested_gst_amount"],
-    }
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [payload_row]},
+    r = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=r.json(),
+        decision_overrides={row["row_key"]: {
+            "account_id": row["suggested_account_id"],
+            "tax_code": row["suggested_tax_code"],
+            "gst_amount": row["suggested_gst_amount"],
+        }},
     )
     assert r.status_code == 200, r.text
 
@@ -1088,21 +1237,16 @@ def test_counter_party_header_with_hyphen_imports_and_persists(client, biz_bank)
     row = body["rows"][0]
     assert row["parsed"]["counter_party_name"] == "Jane Sample"
 
-    payload_row = {
-        "occurred_at": row["parsed"]["occurred_at"],
-        "direction": row["parsed"]["direction"],
-        "amount": row["parsed"]["amount"],
-        "dedup_key": row["dedup_key"],
-        "memo": row["parsed"]["memo"],
-        "counter_party_name": row["parsed"]["counter_party_name"],
-        "account_id": row["suggested_account_id"],
-        "tax_code": row["suggested_tax_code"],
-        "gst_amount": row["suggested_gst_amount"] or "0.00",
-    }
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [payload_row]},
+    r = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=body,
+        decision_overrides={row["row_key"]: {
+            "account_id": row["suggested_account_id"],
+            "tax_code": row["suggested_tax_code"] or "standard",
+            "gst_amount": row["suggested_gst_amount"] or "0.00",
+        }},
     )
     assert r.status_code == 200, r.text
 
@@ -1142,21 +1286,16 @@ def test_commit_applies_account_and_tax_code(client, accounts, biz_bank):
     csv = "Date,Description,Debit,Credit\n2026-05-01,Office rent,1500.00,\n"
     r = _upload(client, biz_bank["id"], csv)
     rows = r.json()["rows"]
-    commit = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [
-            {
-                "occurred_at": rows[0]["parsed"]["occurred_at"],
-                "direction": rows[0]["parsed"]["direction"],
-                "amount": rows[0]["parsed"]["amount"],
-                "dedup_key": rows[0]["dedup_key"],
-                "memo": rows[0]["parsed"]["memo"],
-                "account_id": rent["id"],
-                "tax_code": "standard",
-                "gst_amount": "136.36",
-            }
-        ]},
+    commit = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=r.json(),
+        decision_overrides={rows[0]["row_key"]: {
+            "account_id": rent["id"],
+            "tax_code": "standard",
+            "gst_amount": "136.36",
+        }},
     )
     assert commit.json()["created"] == 1
     # Verify the txn lands with all the fields wired.
@@ -1336,65 +1475,67 @@ def test_patch_bank_account_renames_and_updates_details(client, biz_bank):
 def test_commit_rejects_missing_or_inactive_account(client, accounts, biz_bank):
     rent = accounts["6100"]
     csv = "Date,Description,Debit,Credit\n2026-05-01,Office rent,1500.00,\n"
-    row = _upload(client, biz_bank["id"], csv).json()["rows"][0]
-
-    payload_row = {
-        "occurred_at": row["parsed"]["occurred_at"],
-        "direction": row["parsed"]["direction"],
-        "amount": row["parsed"]["amount"],
-        "dedup_key": row["dedup_key"],
-        "memo": row["parsed"]["memo"],
-        "account_id": 999999,
-        "tax_code": "standard",
-        "gst_amount": "0.00",
-    }
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [payload_row]},
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    r = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=preview,
+        decision_overrides={row["row_key"]: {"account_id": 999999}},
     )
     assert r.status_code == 400
     assert r.json()["detail"] == (
         "Row 1: account_id does not reference an existing account"
     )
-    assert payload_row["memo"] not in r.json()["detail"]
+    assert row["parsed"]["memo"] not in r.json()["detail"]
 
     client.patch(
         f"/api/v1/accounts/{rent['id']}",
         headers=HEAD,
         json={"active": False},
     )
-    payload_row["account_id"] = rent["id"]
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={"rows": [payload_row]},
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    r = _commit_preview(
+        client,
+        biz_bank["id"],
+        csv,
+        preview=preview,
+        decision_overrides={row["row_key"]: {"account_id": rent["id"]}},
     )
     assert r.status_code == 400
     assert r.json()["detail"] == (
         "Row 1: account_id references an inactive account"
     )
-    assert payload_row["memo"] not in r.json()["detail"]
+    assert row["parsed"]["memo"] not in r.json()["detail"]
 
 
-def test_commit_skips_duplicate_rows_inside_same_payload(client, biz_bank):
+def test_commit_rejects_repeated_decision_row_key(client, biz_bank):
     csv = "Date,Description,Credit\n2026-05-01,Salary,5000.00\n"
-    row = _upload(client, biz_bank["id"], csv).json()["rows"][0]
-    payload_row = {
-        "occurred_at": row["parsed"]["occurred_at"],
-        "direction": row["parsed"]["direction"],
-        "amount": row["parsed"]["amount"],
-        "dedup_key": row["dedup_key"],
-        "memo": row["parsed"]["memo"],
+    preview = _upload(client, biz_bank["id"], csv).json()
+    row = preview["rows"][0]
+    decision = {
+        "row_key": row["row_key"],
+        "include": True,
+        "account_id": None,
+        "tax_code": "none",
+        "gst_amount": "0.00",
+        "invoice_allocations": [],
     }
-
     r = client.post(
         f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
         headers=HEAD,
-        json={"rows": [payload_row, payload_row]},
+        files={"file": ("stmt.csv", io.BytesIO(csv.encode("utf-8")), "text/csv")},
+        data={"payload_json": json.dumps({
+            "preview_key": preview["preview_key"],
+            "mapping": preview["mapping"],
+            "import_mode": "new_import",
+            "rows": [decision, decision],
+        })},
     )
-    assert r.status_code == 200, r.text
-    assert r.json() == {"created": 1, "skipped_duplicates": 1}
+    assert r.status_code == 400, r.text
+    assert "row identity is invalid or repeated" in r.json()["detail"]
 
 
 def test_inactive_bank_account_rejects_manual_entry_and_import(client, biz_bank):
@@ -1423,23 +1564,9 @@ def test_inactive_bank_account_rejects_manual_entry_and_import(client, biz_bank)
     assert r.status_code == 400
     assert "inactive" in r.json()["detail"]
 
-    r = client.post(
-        f"/api/v1/bank-accounts/{biz_bank['id']}/import/commit",
-        headers=HEAD,
-        json={
-            "rows": [
-                {
-                    "occurred_at": "2026-05-01",
-                    "direction": "in",
-                    "amount": "5000.00",
-                    "dedup_key": "inactive-test",
-                    "memo": "Salary",
-                }
-            ]
-        },
-    )
-    assert r.status_code == 400
-    assert "inactive" in r.json()["detail"]
+    assert client.get(
+        f"/api/v1/bank-accounts/{biz_bank['id']}/transactions", headers=HEAD
+    ).json() == []
 
 
 # --- Unit: amount parser edge cases (BUG-F6 parenthesised negatives, BUG-B7 sci notation) ---

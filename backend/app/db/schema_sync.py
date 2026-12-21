@@ -47,6 +47,23 @@ class SQLiteIndexSignature:
 # These indexes are deliberately migration-owned rather than present in the
 # SQLAlchemy model. MIGRATION_INDEX_SIGNATURES is company-database-only.
 MIGRATION_INDEX_SIGNATURES: dict[str, tuple[SQLiteIndexSignature, ...]] = {
+    "bank_transactions": (
+        SQLiteIndexSignature(
+            "uq_bank_txn_provider_identity",
+            ("bank_account_id", "provider_namespace", "provider_transaction_id"),
+            unique=True,
+            where=(
+                "provider_namespace IS NOT NULL "
+                "AND provider_transaction_id IS NOT NULL"
+            ),
+        ),
+        SQLiteIndexSignature(
+            "uq_bank_txn_import_row_identity",
+            ("bank_account_id", "import_instance_id", "import_row_key"),
+            unique=True,
+            where="import_instance_id IS NOT NULL AND import_row_key IS NOT NULL",
+        ),
+    ),
     "invoices": (
         SQLiteIndexSignature(
             "uq_invoice_source_ref",

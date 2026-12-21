@@ -19,6 +19,7 @@ import type {
   Account,
   BankAccountWithBalance,
   BankImportCommitResult,
+  BankImportMode,
   BankImportPreview,
   BankImportPreviewRow,
   BankTransaction,
@@ -927,6 +928,8 @@ function ImportStatementDialog({
   const [bankFormat, setBankFormat] = useState("auto");
   const [preview, setPreview] = useState<BankImportPreview | null>(null);
   const [rows, setRows] = useState<ImportRow[]>([]);
+  const [importMode, setImportMode] = useState<BankImportMode>("new_import");
+  const [sameImportInstanceId, setSameImportInstanceId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const isPdf = !!file && file.name.toLowerCase().endsWith(".pdf");
@@ -950,7 +953,7 @@ function ImportStatementDialog({
     mutationFn: async (f: File) => {
       const form = new FormData();
       form.append("file", f);
-      if (f.name.toLowerCase().endsWith(".pdf")) {
+      if (f.name.toLowerCase().endsWith(".pdf") || bankFormat !== "auto") {
         form.append("bank_format", bankFormat);
       }
       const { data } = await api.post<BankImportPreview>(
@@ -975,10 +978,16 @@ function ImportStatementDialog({
             override_tax_code: deferredControl
               ? "none"
               : ((r.suggested_tax_code ?? "standard") as TaxCode),
-            // Default: include if ok and not duplicate.
-            included: r.ok && !r.is_duplicate,
+            included:
+              r.ok && !r.is_duplicate && !r.requires_review && !r.review_blocked,
           };
         }),
+      );
+      setImportMode("new_import");
+      setSameImportInstanceId(
+        p.existing_import_instances.length === 1
+          ? p.existing_import_instances[0]
+          : "",
       );
       setError(null);
     },
@@ -987,31 +996,37 @@ function ImportStatementDialog({
 
   const commitMut = useMutation({
     mutationFn: async () => {
-      const payload = {
-        rows: rows
-          .filter((r) => r.included && r.ok && r.parsed.occurred_at && r.parsed.amount && r.parsed.direction)
-          .map((r) => {
-            const deferToReconciliation = defersInvoiceAllocation(r);
-            return {
-              occurred_at: r.parsed.occurred_at!,
-              direction: r.parsed.direction!,
-              amount: r.parsed.amount!,
-              dedup_key: r.dedup_key,
-              account_id: deferToReconciliation ? null : r.override_account_id,
-              tax_code:
-                deferToReconciliation || !gstRegistered ? "none" : r.override_tax_code,
-              memo: r.parsed.memo,
-              counter_party_name: r.parsed.counter_party_name,
-              gst_amount: deferToReconciliation
-                ? "0"
-                : importRowGstAmount(r, gstRegistered),
-              invoice_allocations: [],
-            };
-          }),
-      };
+      if (!file || !preview) throw new Error("The previewed upload is no longer available");
+      const form = new FormData();
+      form.append("file", file, file.name);
+      if (file.name.toLowerCase().endsWith(".pdf") || bankFormat !== "auto") {
+        form.append("bank_format", bankFormat);
+      }
+      form.append("payload_json", JSON.stringify({
+        preview_key: preview.preview_key,
+        mapping: preview.mapping,
+        import_mode: importMode,
+        same_import_instance_id:
+          importMode === "same_import" ? sameImportInstanceId : null,
+        rows: rows.map((r) => {
+          const deferToReconciliation = defersInvoiceAllocation(r);
+          return {
+            row_key: r.row_key,
+            include: r.included && r.ok,
+            account_id: deferToReconciliation ? null : r.override_account_id,
+            tax_code:
+              deferToReconciliation || !gstRegistered ? "none" : r.override_tax_code,
+            gst_amount: deferToReconciliation
+              ? "0"
+              : importRowGstAmount(r, gstRegistered),
+            invoice_allocations: [],
+          };
+        }),
+      }));
       const { data } = await api.post<BankImportCommitResult>(
         `/bank-accounts/${bankAccountId}/import/commit`,
-        payload,
+        form,
+        { headers: { "Content-Type": "multipart/form-data" } },
       );
       return data;
     },
@@ -1038,7 +1053,11 @@ function ImportStatementDialog({
     !!companyQ.data &&
     !commitResult &&
     !!preview &&
-    includedCount > 0 &&
+    (preview.statement_review_required
+      ? importMode === "same_import"
+        ? !!sameImportInstanceId
+        : importMode === "independent_import" && includedCount > 0
+      : importMode === "new_import" && (includedCount > 0 || duplicateCount > 0)) &&
     !commitMut.isPending;
 
   useModalKeys({
@@ -1109,22 +1128,22 @@ function ImportStatementDialog({
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
                 className="block text-sm"
               />
-              {isPdf && (
-                <label className="block text-sm">
-                  <span className="block text-slate-600 mb-1">Bank (for PDF parsing)</span>
-                  <select
-                    className="input w-64"
-                    value={bankFormat}
-                    onChange={(e) => setBankFormat(e.target.value)}
-                  >
-                    <option value="auto">Auto-detect</option>
-                    <option value="cba">Commonwealth Bank (CBA)</option>
-                    <option value="nab">NAB</option>
-                    <option value="anz">ANZ</option>
-                    <option value="westpac">Westpac</option>
-                  </select>
-                </label>
-              )}
+              <label className="block text-sm">
+                <span className="block text-slate-600 mb-1">
+                  {isPdf ? "Bank (for PDF parsing and identity)" : "Bank/provider identity"}
+                </span>
+                <select
+                  className="input w-64"
+                  value={bankFormat}
+                  onChange={(e) => setBankFormat(e.target.value)}
+                >
+                  <option value="auto">Auto-detect / generic source</option>
+                  <option value="cba">Commonwealth Bank (CBA)</option>
+                  <option value="nab">NAB</option>
+                  <option value="anz">ANZ</option>
+                  <option value="westpac">Westpac</option>
+                </select>
+              </label>
               {error && <p className="text-sm text-rose-600">{error}</p>}
             </div>
           ) : (
@@ -1162,6 +1181,88 @@ function ImportStatementDialog({
                 </div>
               )}
 
+              {rows.some((row) => row.review_reason === "provider_namespace_required") && (
+                <label className="block max-w-sm text-sm">
+                  <span className="mb-1 block text-amber-900">
+                    Select the bank/provider source, then preview again
+                  </span>
+                  <select
+                    className="input w-full"
+                    value={bankFormat}
+                    onChange={(event) => {
+                      setBankFormat(event.target.value);
+                      setPreview(null);
+                      setRows([]);
+                    }}
+                  >
+                    <option value="auto">Auto-detect / generic source</option>
+                    <option value="cba">Commonwealth Bank (CBA)</option>
+                    <option value="nab">NAB</option>
+                    <option value="anz">ANZ</option>
+                    <option value="westpac">Westpac</option>
+                  </select>
+                </label>
+              )}
+
+              {preview.statement_review_required && (
+                <fieldset className="rounded border border-amber-300 bg-amber-50 p-3 text-sm">
+                  <legend className="px-1 font-medium text-amber-900">
+                    This no-ID statement matches prior imports
+                  </legend>
+                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-amber-950">
+                    <label className="inline-flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name="bank-import-mode"
+                        value="same_import"
+                        checked={importMode === "same_import"}
+                        onChange={() => {
+                          setImportMode("same_import");
+                          setRows((current) => current.map((row) =>
+                            row.review_reason === "identical_statement"
+                              ? { ...row, included: false }
+                              : row,
+                          ));
+                        }}
+                      />
+                      Replay one recorded import
+                    </label>
+                    <label className="inline-flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name="bank-import-mode"
+                        value="independent_import"
+                        checked={importMode === "independent_import"}
+                        onChange={() => {
+                          setImportMode("independent_import");
+                          setRows((current) => current.map((row) =>
+                            row.review_reason === "identical_statement" && row.ok
+                              ? { ...row, included: true }
+                              : row,
+                          ));
+                        }}
+                      />
+                      Record an independent statement
+                    </label>
+                  </div>
+                  {importMode === "same_import" && (
+                    <label className="mt-3 block max-w-xl">
+                      <span className="mb-1 block">Recorded import instance</span>
+                      <select
+                        className="input w-full"
+                        value={sameImportInstanceId}
+                        onChange={(event) => setSameImportInstanceId(event.target.value)}
+                      >
+                        <option value="">Select an import instance</option>
+                        {preview.existing_import_instances.map((instanceId) => (
+                          <option key={instanceId} value={instanceId}>{instanceId}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </fieldset>
+              )}
+
               <div className="overflow-auto border border-slate-200 rounded">
                 <table className="w-full min-w-[920px] text-xs">
                   <thead className="bg-slate-50 text-left">
@@ -1180,7 +1281,7 @@ function ImportStatementDialog({
                   <tbody>
                     {rows.map((r, i) => (
                       <tr
-                        key={r.row_no}
+                        key={r.row_key}
                         className={`border-t ${
                           !r.ok
                             ? "bg-rose-50"
@@ -1193,7 +1294,7 @@ function ImportStatementDialog({
                           <input
                             type="checkbox"
                             checked={r.included}
-                            disabled={!r.ok}
+                            disabled={!r.ok || r.review_blocked}
                             onChange={(e) =>
                               setRows((curr) =>
                                 curr.map((x, j) =>
@@ -1286,13 +1387,23 @@ function ImportStatementDialog({
                           </select>
                         </td>
                         <td className="px-2 py-1 text-slate-500">
-                          {defersInvoiceAllocation(r) ? (
+                          {r.review_blocked ? (
+                            <span className="text-rose-700">
+                              {r.review_reason === "provider_namespace_required"
+                                ? "Select the bank/provider source and preview again"
+                                : "Provider ID conflict; omit this row"}
+                            </span>
+                          ) : defersInvoiceAllocation(r) ? (
                             <span className="text-blue-700">
                               import uncategorised; allocate invoices in Reconciliation
                             </span>
                           ) : r.issue ??
                             (r.is_duplicate ? (
                               "duplicate"
+                            ) : r.review_reason === "identical_statement" ? (
+                              "statement-level choice required"
+                            ) : r.requires_review ? (
+                              "possible existing transaction; review before including"
                             ) : r.suggestion_source === "rule" && r.matched_rule_description ? (
                               `rule: ${r.matched_rule_description}`
                             ) : r.suggestion_source === "heuristic" && r.matched_rule_description ? (
